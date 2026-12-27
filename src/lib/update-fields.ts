@@ -19,7 +19,7 @@ export function meetingUpdateFields(
     ...(agentChanged ? { agentId: input.agentId } : {}),
     ...(input.agenda === undefined
       ? {}
-      : { agenda: input.agenda?.trim() ? input.agenda : null }),
+      : { agenda: input.agenda?.trim() || null }),
     ...(input.scheduledAt === undefined
       ? {}
       : {
