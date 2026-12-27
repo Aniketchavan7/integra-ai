@@ -101,12 +101,18 @@ await streamVideo.upsertUsers([
 ]);
 ```
 
-The protected `meetings.generateChatToken` mutation creates a Chat token for the authenticated user's ID and provisions that user with `streamChat.upsertUser`. Its upsert payload contains only the ID, with the same enforced role:
+The protected `meetings.generateChatToken` mutation creates a Chat token for the authenticated user's ID and provisions that user with `streamChat.upsertUser`. Chat uses the same name, fallback avatar and regular user role as Video:
 
 ```ts
 const token = streamChat.createToken(ctx.auth.user.id);
 await streamChat.upsertUser(
-  withRegularStreamRole({ id: ctx.auth.user.id })
+  withRegularStreamRole({
+    id: ctx.auth.user.id,
+    name: ctx.auth.user.name,
+    image:
+      ctx.auth.user.image ??
+      generateAvatarUri({ seed: ctx.auth.user.name, variant: "initials" }),
+  })
 );
 return token;
 ```
@@ -136,8 +142,8 @@ The procedure also passes `validity_in_seconds` using a value calculated as the 
 The `generateChatToken` protected mutation in [`src/modules/meetings/server/procedures.ts`](../src/modules/meetings/server/procedures.ts):
 
 1. Creates a Chat token for `ctx.auth.user.id` with `streamChat.createToken`.
-2. Upserts that ID into Stream Chat with the enforced `user` role.
-3. Returns the token.
+2. Upserts the ID, name and image with the enforced `user` role.
+3. Returns the token string directly to the provider in `ChatUI`.
 
 No expiry argument is supplied to `createToken` here, so this repository does not set a Chat token lifetime explicitly. [`ChatUI`](../src/modules/meetings/ui/components/chat-ui.tsx) supplies a token-provider callback to `useCreateChatClient`; the callback requests a token from the protected mutation and throws on failure. The code does not implement a separate token refresh timer.
 

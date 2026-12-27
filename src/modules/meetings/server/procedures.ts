@@ -115,7 +115,13 @@ export const meetingsRouter = createTRPCRouter({
   generateChatToken: protectedProcedure.mutation(async ({ ctx }) => {
     const token = streamChat.createToken(ctx.auth.user.id);
     await streamChat.upsertUser(
-      withRegularStreamRole({ id: ctx.auth.user.id })
+      withRegularStreamRole({
+        id: ctx.auth.user.id,
+        name: ctx.auth.user.name,
+        image:
+          ctx.auth.user.image ??
+          generateAvatarUri({ seed: ctx.auth.user.name, variant: "initials" }),
+      })
     );
     return token;
   }),
