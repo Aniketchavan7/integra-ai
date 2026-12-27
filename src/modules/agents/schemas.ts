@@ -17,8 +17,8 @@ export const AGENT_VOICES = [
 export const agentVoiceSchema = z.enum(AGENT_VOICES);
 
 export const agentsInsertSchema = z.object({
-  name: z.string().min(1, { message: "Name is required" }),
-  instructions: z.string().min(1, { message: "Instructions are required" }),
+  name: z.string().trim().min(1, { message: "Name is required" }),
+  instructions: z.string().trim().min(1, { message: "Instructions are required" }),
   voice: agentVoiceSchema.default("alloy"),
 });
 

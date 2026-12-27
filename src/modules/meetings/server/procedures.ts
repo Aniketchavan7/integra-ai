@@ -627,42 +627,8 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
-      // Insert from the owned agent row to make the ownership check atomic with
-      // meeting creation. A concurrent agent deletion therefore cannot pass
-      // validation and still create a meeting.
-      const [createdMeeting] = await db
-        .insert(meetings)
-        .select(
-          db
-            .select({
-              name: sql<string>`${input.name}`.as("name"),
-              userId: sql<string>`${ctx.auth.user.id}`.as("user_id"),
-              agentId: agents.id,
-              agenda: sql<string | null>`${input.agenda?.trim() ? input.agenda : null}::text`.as(
-                "agenda"
-              ),
-              scheduledAt: sql<Date | null>`${input.scheduledAt ?? null}::timestamptz`.as(
-                "scheduled_at"
-              ),
-            })
-            .from(agents)
-            .where(
-              and(
-                eq(agents.id, input.agentId),
-                eq(agents.userId, ctx.auth.user.id)
-              )
-            )
-        )
-        .returning();
-
-      if (!createdMeeting) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Agent not found",
-        });
-      }
-
-      const call = streamVideo.video.call("default", createdMeeting.id);
+      const meetingId = nanoid();
+      const call = streamVideo.video.call("default", meetingId);
       await call.create({
         data: {
           created_by_id: ctx.auth.user.id,
@@ -706,10 +672,13 @@ export const meetingsRouter = createTRPCRouter({
             db.select({
               id: sql<string>`${meetingId}::text`.as("id"),
               name: sql<string>`${input.name}::text`.as("name"),
-              agenda: sql<string | null>`${input.agenda?.trim() ? input.agenda : null}::text`.as("agenda"),
+              agenda: sql<string | null>`${input.agenda || null}::text`.as("agenda"),
               userId: agents.userId,
               agentId: agents.id,
               status: sql`'upcoming'::meeting_status`.as("status"),
+              scheduledAt: sql<Date | null>`${input.scheduledAt ?? null}::timestamptz`.as(
+                "scheduled_at"
+              ),
               startedAt: sql`null::timestamp`.as("started_at"),
               endedAt: sql`null::timestamp`.as("ended_at"),
               transcriptUrl: sql`null::text`.as("transcript_url"),
