@@ -7,7 +7,12 @@ procedure checklist.
 
 ## 1. Overview
 
-The root API is exposed as a typed tRPC router. It currently has two namespaces:
+The [root router](../src/trpc/routers/_app.ts) registers `agents`, `dashboard`,
+`meetings`, and `tasks`. For the protected `dashboard.getOverview` query, see
+[Home dashboard analytics](dashboard-analytics.md) for the response fields,
+aggregation rules, and charts.
+
+The tables below cover the agent and meeting procedures.
 
 | Namespace | Procedures |
 |---|---|
