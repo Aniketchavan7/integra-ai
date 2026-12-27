@@ -34,7 +34,7 @@ import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-t
 import { withRegularStreamRole } from "./stream-user";
 import { toTranscriptTRPCError } from "./transcript-trpc-error";
 import { inngest } from "@/inngest/client";
-import { SUMMARY_FAILURE_MESSAGE } from "@/inngest/functions";
+import { SUMMARY_FAILURE_MESSAGE } from "../utils/summary-processing";
 import {
   buildDecisionItemUpdate,
   DECISION_ITEM_STATUSES,

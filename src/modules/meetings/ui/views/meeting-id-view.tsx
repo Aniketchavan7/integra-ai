@@ -14,6 +14,8 @@ import { useConfirm } from "@/hooks/use-confirm";
 import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
 
+import { parseScheduledAt } from "../../utils/meeting-schedule";
+import { canRetrySummary } from "../../utils/summary-processing";
 import { MeetingIdViewHeader } from "../components/meeting-id-view-header";
 import { MeetingAgenda } from "../components/meeting-agenda";
 import { MeetingTasksBoard } from "../components/meeting-tasks-board";
@@ -83,6 +85,23 @@ export const MeetingIdView = ({ meetingId }: Props) => {
     })
   );
 
+  const retrySummary = useMutation(
+    trpc.meetings.retrySummaryProcessing.mutationOptions({
+      onSuccess: async () => {
+        await Promise.all([
+          queryClient.invalidateQueries(
+            trpc.meetings.getOne.queryOptions({ id: meetingId })
+          ),
+          queryClient.invalidateQueries(trpc.meetings.getMany.pathFilter()),
+        ]);
+        toast.success("Summary processing restarted");
+      },
+      onError: (error) => {
+        toast.error(error.message);
+      },
+    })
+  );
+
   const handleCancelMeeting = async () => {
     const ok = await confirmCancel();
 
@@ -99,9 +118,11 @@ export const MeetingIdView = ({ meetingId }: Props) => {
     await removeMeeting.mutateAsync({ id: meetingId });
   };
 
+  const scheduledAt = parseScheduledAt(data.scheduledAt);
   const isActive = data.status === "active";
   const isUpcoming = data.status === "upcoming";
-  const isCancelled = data.status === "cancelled";
+  const isSummaryFailure = canRetrySummary(data);
+  const isCancelled = data.status === "cancelled" && !isSummaryFailure;
   const isCompleted = data.status === "completed";
   const isProcessing = data.status === "processing";
 
@@ -119,7 +140,7 @@ export const MeetingIdView = ({ meetingId }: Props) => {
           meetingId={meetingId}
           meetingName={data.name}
           agenda={data.agenda}
-          scheduledAt={data.scheduledAt}
+          scheduledAt={scheduledAt}
           onEdit={() => setUpdateMeetingDialogOpen(true)}
           onRemove={handleRemoveMeeting}
         />
@@ -127,7 +148,14 @@ export const MeetingIdView = ({ meetingId }: Props) => {
         <MeetingAgenda agenda={data.agenda} />
         <MeetingTasksBoard meetingId={meetingId} />
         {isCancelled && <CancelledState />}
-        {isProcessing && <ProcessingState />}
+        {(isProcessing || isSummaryFailure) && (
+          <ProcessingState
+            meeting={data}
+            onRetry={() => retrySummary.mutate({ id: meetingId })}
+            isRetrying={retrySummary.isPending}
+            error={retrySummary.error?.message}
+          />
+        )}
         {isCompleted && <CompletedState data={data} />}
         {isActive && <ActiveState meetingId={meetingId}/>}
         {isUpcoming && (
@@ -136,7 +164,7 @@ export const MeetingIdView = ({ meetingId }: Props) => {
             meetingId={meetingId}
             meetingName={data.name}
             agenda={data.agenda}
-            scheduledAt={data.scheduledAt}
+            scheduledAt={scheduledAt}
             onCancelMeeting={handleCancelMeeting}
             isCancelling={cancelMeeting.isPending}
           />

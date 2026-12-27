@@ -1,6 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
+import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
 import { db } from "@/db";
 import { agents, meetingDecisionItems, meetings, user } from "@/db/schema";
 import { inngest } from "@/inngest/client";
@@ -16,8 +17,6 @@ import {
   filterNewDecisionItems,
   resolveDecisionOwner,
 } from "@/modules/meetings/server/decision-items";
-
-export const SUMMARY_FAILURE_MESSAGE = "Summary generation failed. Please retry.";
 
 const SUMMARY_TRANSCRIPT_TIMEOUT_MS = 30_000;
 
