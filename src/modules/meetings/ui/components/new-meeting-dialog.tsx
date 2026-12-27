@@ -1,3 +1,4 @@
+import type { AgentGetOne } from "@/modules/agents/types";
 import { ResponsiveDialog } from "@/components/responsive-dialog";
 
 import { MeetingForm } from "./meeting-form";
@@ -5,10 +6,15 @@ import { useRouter } from "next/navigation";
 
 interface NewMeetingDialogProps {
   open: boolean;
+  defaultAgent?: Pick<AgentGetOne, "id" | "name">;
   onOpenChange: (open: boolean) => void;
 }
 
-export const NewMeetingDialog = ({ open, onOpenChange }: NewMeetingDialogProps) => {
+export const NewMeetingDialog = ({
+  open,
+  onOpenChange,
+  defaultAgent,
+}: NewMeetingDialogProps) => {
   const router = useRouter();
   return (
     <ResponsiveDialog
@@ -17,11 +23,14 @@ export const NewMeetingDialog = ({ open, onOpenChange }: NewMeetingDialogProps) 
       open={open}
       onOpenChange={onOpenChange}
     >
-      <MeetingForm onSuccess={(id) => {
-        onOpenChange(false);
-        router.push(`/meetings/${id}`);
-      }}
-      onCancel={() => onOpenChange(false)}
+      <MeetingForm
+        key={defaultAgent?.id}
+        defaultAgent={defaultAgent}
+        onSuccess={(id) => {
+          onOpenChange(false);
+          router.push(`/meetings/${id}`);
+        }}
+        onCancel={() => onOpenChange(false)}
       />
     </ResponsiveDialog>
   );
