@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Markdown from "react-markdown";
 import { toast } from "sonner";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpenTextIcon,
   FileTextIcon,
@@ -13,8 +14,12 @@ import {
   SparklesIcon,
   CopyIcon,
   ListChecksIcon,
+  ShieldCheckIcon,
+  DownloadIcon,
+  RefreshCwIcon,
 } from "lucide-react";
 
+import { useTRPC } from "@/trpc/client";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { GeneratedAvatar } from "@/components/generated-avatar";
@@ -27,17 +32,123 @@ import { formatDuration } from "@/lib/utils";
 import { Transcript } from "./transcript";
 import { ChatProvider } from "./chat-provider";
 import { DecisionRegister } from "./decision-register";
+import {
+  MediaAccessPanel,
+  triggerSignedDownload,
+} from "./media-access-panel";
 
 interface Props {
   data: MeetingGetOne;
 }
 
 export const CompletedState = ({ data }: Props) => {
+  const trpc = useTRPC();
+  const queryClient = useQueryClient();
+
   const [activeTab, setActiveTab] = useState("summary");
   const [currentTimeMs, setCurrentTimeMs] = useState<number | null>(null);
+  const [signedRecordingUrl, setSignedRecordingUrl] = useState<string | null>(
+    null
+  );
+  const [recordingError, setRecordingError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
+
+  const isRecordingPolicyBlocked =
+    Boolean(data.mediaPolicy?.revokedAt) ||
+    data.mediaPolicy?.allowRecording === false;
+
+  const {
+    mutate: mutateRecordingAccess,
+    isPending: isLoadingRecordingAccess,
+  } = useMutation(
+    trpc.meetings.requestMediaAccess.mutationOptions({
+      onSuccess: (result) => {
+        setSignedRecordingUrl(result.url);
+        setRecordingError(null);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+      onError: (error) => {
+        setSignedRecordingUrl(null);
+        setRecordingError(error.message);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+    })
+  );
+
+  const downloadRecording = useMutation(
+    trpc.meetings.requestMediaAccess.mutationOptions({
+      onSuccess: (result) => {
+        triggerSignedDownload(result.url);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+      onError: (error) => {
+        toast.error(error.message);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+    })
+  );
+
+  const clearSignedRecording = useCallback(() => {
+    setSignedRecordingUrl(null);
+    setRecordingError(null);
+  }, []);
+
+  useEffect(() => {
+    setSignedRecordingUrl(null);
+    setRecordingError(null);
+  }, [
+    data.id,
+    data.mediaPolicy?.policyVersion,
+    data.mediaPolicy?.revokedAt,
+    data.mediaPolicy?.allowRecording,
+  ]);
+
+  const requestRecordingLink = useCallback(() => {
+    if (!data.hasRecording || isRecordingPolicyBlocked) {
+      return;
+    }
+    setRecordingError(null);
+    mutateRecordingAccess({
+      meetingId: data.id,
+      asset: "recording",
+    });
+  }, [
+    data.hasRecording,
+    data.id,
+    isRecordingPolicyBlocked,
+    mutateRecordingAccess,
+  ]);
+
+  useEffect(() => {
+    if (
+      activeTab === "recording" &&
+      data.hasRecording &&
+      !isRecordingPolicyBlocked &&
+      !signedRecordingUrl &&
+      !isLoadingRecordingAccess &&
+      !recordingError
+    ) {
+      requestRecordingLink();
+    }
+  }, [
+    activeTab,
+    data.hasRecording,
+    isRecordingPolicyBlocked,
+    signedRecordingUrl,
+    isLoadingRecordingAccess,
+    recordingError,
+    requestRecordingLink,
+  ]);
 
   const seekPendingTimestamp = useCallback((video: HTMLVideoElement) => {
     const targetSeconds = pendingSeekRef.current;
@@ -62,8 +173,17 @@ export const CompletedState = ({ data }: Props) => {
   }, []);
 
   const handleTimestampClick = (timestampMs: number) => {
-    if (!data.recordingUrl) {
+    if (!data.hasRecording) {
       toast.error("Recording is not available for this meeting.");
+      return;
+    }
+
+    if (isRecordingPolicyBlocked) {
+      toast.error(
+        data.mediaPolicy?.revokedAt
+          ? "Media access has been revoked for this meeting."
+          : "Recording access is disabled by meeting policy."
+      );
       return;
     }
 
@@ -98,7 +218,7 @@ export const CompletedState = ({ data }: Props) => {
     if (video && video.readyState >= 1) {
       seekPendingTimestamp(video);
     }
-  }, [activeTab, seekPendingTimestamp]);
+  }, [activeTab, seekPendingTimestamp, signedRecordingUrl]);
 
   const handleCopySummary = useCallback(async () => {
     const summary = data.summary;
@@ -129,6 +249,10 @@ export const CompletedState = ({ data }: Props) => {
 
   const handleVideoError = () => {
     pendingSeekRef.current = null;
+    setSignedRecordingUrl(null);
+    setRecordingError(
+      "Unable to load the meeting recording. The link may have expired or access was revoked."
+    );
     toast.error("Unable to load the meeting recording.");
   };
 
@@ -178,6 +302,14 @@ export const CompletedState = ({ data }: Props) => {
                 <ListChecksIcon />
                 Decisions
               </TabsTrigger>
+
+              <TabsTrigger
+                value="access"
+                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
+              >
+                <ShieldCheckIcon />
+                Access &amp; Audit
+              </TabsTrigger>
             </TabsList>
 
             <ScrollBar orientation="horizontal" />
@@ -192,37 +324,102 @@ export const CompletedState = ({ data }: Props) => {
           <DecisionRegister meetingId={data.id} />
         </TabsContent>
 
+        <TabsContent value="access">
+          <MediaAccessPanel
+            meetingId={data.id}
+            onPolicyUpdated={clearSignedRecording}
+          />
+        </TabsContent>
+
         <TabsContent value="transcript">
           <Transcript
             meetingId={data.id}
             currentTimeMs={currentTimeMs}
             onTimestampClick={handleTimestampClick}
+            hasTranscript={data.hasTranscript}
           />
         </TabsContent>
 
         <TabsContent value="recording" forceMount>
-          <div className="bg-white rounded-lg border px-4 py-5">
-            {data.recordingUrl ? (
-              <video
-                ref={videoRef}
-                src={data.recordingUrl}
-                className="w-full rounded-lg"
-                controls
-                preload="metadata"
-                onLoadedMetadata={(event) =>
-                  seekPendingTimestamp(event.currentTarget)
-                }
-                onTimeUpdate={(event) =>
-                  setCurrentTimeMs(event.currentTarget.currentTime * 1000)
-                }
-                onSeeked={(event) =>
-                  setCurrentTimeMs(event.currentTarget.currentTime * 1000)
-                }
-                onError={handleVideoError}
-              />
-            ) : (
+          <div className="bg-white rounded-lg border px-4 py-5 flex flex-col gap-y-4">
+            {!data.hasRecording ? (
               <p className="text-sm text-muted-foreground">
                 Recording is not available for this meeting.
+              </p>
+            ) : isRecordingPolicyBlocked ? (
+              <div className="flex flex-col items-start gap-2 rounded-md border p-4" role="alert">
+                <p className="text-sm font-medium">Recording access restricted</p>
+                <p className="text-sm text-muted-foreground">
+                  {data.mediaPolicy?.revokedAt
+                    ? "Media access has been revoked for this meeting. Restore access in the Access & Audit tab to play or download the recording."
+                    : "Recording access is currently disabled by this meeting's access policy."}
+                </p>
+              </div>
+            ) : recordingError ? (
+              <div className="flex flex-col items-start gap-3 rounded-md border p-4" role="alert">
+                <p className="text-sm text-muted-foreground">{recordingError}</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={requestRecordingLink}
+                  disabled={isLoadingRecordingAccess}
+                >
+                  <RefreshCwIcon className="size-4" aria-hidden="true" />
+                  Reload Recording
+                </Button>
+              </div>
+            ) : signedRecordingUrl ? (
+              <>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={requestRecordingLink}
+                    disabled={isLoadingRecordingAccess}
+                  >
+                    <RefreshCwIcon className="size-4" aria-hidden="true" />
+                    Refresh Link
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={downloadRecording.isPending}
+                    onClick={() =>
+                      downloadRecording.mutate({
+                        meetingId: data.id,
+                        asset: "recording",
+                        download: true,
+                      })
+                    }
+                  >
+                    <DownloadIcon className="size-4" aria-hidden="true" />
+                    Download Recording
+                  </Button>
+                </div>
+                <video
+                  ref={videoRef}
+                  src={signedRecordingUrl}
+                  className="w-full rounded-lg"
+                  controls
+                  preload="metadata"
+                  onLoadedMetadata={(event) =>
+                    seekPendingTimestamp(event.currentTarget)
+                  }
+                  onTimeUpdate={(event) =>
+                    setCurrentTimeMs(event.currentTarget.currentTime * 1000)
+                  }
+                  onSeeked={(event) =>
+                    setCurrentTimeMs(event.currentTarget.currentTime * 1000)
+                  }
+                  onError={handleVideoError}
+                />
+              </>
+            ) : (
+              <p className="text-sm text-muted-foreground" role="status">
+                Preparing authorized recording stream…
               </p>
             )}
           </div>
