@@ -157,7 +157,14 @@ export const meetingsRouter = createTRPCRouter({
       return { status: "processing" as const };
     }),
   generateChatToken: protectedProcedure.mutation(async ({ ctx }) => {
-    const token = streamChat.createToken(ctx.auth.user.id);
+    const now = Math.floor(Date.now() / 1000);
+    // Expires after one hour, so a leaked token does not work forever. The
+    // issued-at time is 60 seconds back to allow for small clock differences.
+    const token = streamChat.createToken(
+      ctx.auth.user.id,
+      now + 3600,
+      now - 60
+    );
     await streamChat.upsertUser(
       withRegularStreamRole({
         id: ctx.auth.user.id,
