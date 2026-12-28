@@ -11,8 +11,16 @@ import { isReversedDateRange, REVERSED_DATE_RANGE_MESSAGE } from "@/lib/filters"
 import { MeetingStatus } from "./types";
 import { hasValidIsoCalendarDate } from "./utils/meeting-schedule";
 
+export const MEETING_NAME_MAX_LENGTH = 200;
+
 export const meetingsInsertSchema = z.object({
-  name: z.string().trim().min(1, { message: "Name is required" }),
+  name: z
+    .string()
+    .trim()
+    .min(1, { message: "Name is required" })
+    .max(MEETING_NAME_MAX_LENGTH, {
+      message: `Name must be ${MEETING_NAME_MAX_LENGTH.toLocaleString("en-US")} characters or fewer`,
+    }),
   agentId: z.string().min(1, { message: "Agent is required" }),
   agenda: z
     .string()

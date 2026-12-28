@@ -31,7 +31,10 @@ import {
 } from "@/components/ui/form";
 
 import { MeetingGetOne } from "../../types";
-import { meetingsInsertSchema } from "../../schemas";
+import {
+  MEETING_NAME_MAX_LENGTH,
+  meetingsInsertSchema,
+} from "../../schemas";
 import {
   combineLocalDateAndTime,
   parseScheduledAt,
@@ -165,6 +168,9 @@ export const MeetingForm = ({
                     placeholder="Enter meeting name (e.g., Math Consultations)"
                   />
                 </FormControl>
+                <FormDescription>
+                  Up to {MEETING_NAME_MAX_LENGTH.toLocaleString("en-US")} characters.
+                </FormDescription>
                 <FormMessage />
               </FormItem>
             )}
