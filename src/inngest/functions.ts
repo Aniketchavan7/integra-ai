@@ -1,4 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
+import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
 import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
@@ -14,6 +15,9 @@ import {
 } from "@/db/schema";
 import { inngest } from "@/inngest/client";
 import { toSummaryStepError } from "@/inngest/summary-step-error";
+import { executeWebhookDelivery } from "@/modules/webhooks/server/delivery";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
+import { drizzleWebhookStore } from "@/modules/webhooks/server/production-store";
 
 import {
   fetchTranscriptText,
@@ -66,7 +70,7 @@ export const meetingsProcessing = inngest.createFunction(
         error: error instanceof Error ? error.message : String(error),
       });
 
-      await db
+      const [failedMeeting] = await db
         .update(meetings)
         .set({ status: "cancelled", summary: SUMMARY_FAILURE_MESSAGE })
         .where(
@@ -74,7 +78,18 @@ export const meetingsProcessing = inngest.createFunction(
             eq(meetings.id, event.data.event.data.meetingId),
             eq(meetings.status, "processing")
           )
-        );
+        )
+        .returning();
+
+      if (failedMeeting) {
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.failed",
+          meeting: failedMeeting,
+          idempotencyKey: `meeting.failed:${failedMeeting.id}:${event.data.event.id ?? "failure"}`,
+          failureReason:
+            error instanceof Error ? error.message : SUMMARY_FAILURE_MESSAGE,
+        });
+      }
     },
   },
   { event: "meetings/processing" },
@@ -176,8 +191,8 @@ export const meetingsProcessing = inngest.createFunction(
     );
 
     const summaryText = (output[0] as TextMessage).content as string;
-    await step.run("save-summary", async () => {
-      await db
+    const completedMeeting = await step.run("save-summary", async () => {
+      const [updated] = await db
         .update(meetings)
         .set({
           summary: summaryText,
@@ -188,8 +203,20 @@ export const meetingsProcessing = inngest.createFunction(
             eq(meetings.id, event.data.meetingId),
             eq(meetings.status, "processing")
           )
-        );
+        )
+        .returning();
+      return updated ?? null;
     });
+
+    if (completedMeeting) {
+      await step.run("emit-meeting-completed-webhook", async () => {
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.completed",
+          meeting: completedMeeting,
+          idempotencyKey: `meeting.completed:${completedMeeting.id}:${event.id ?? "run"}`,
+        });
+      });
+    }
 
     // Decision register extraction runs only after the markdown summary is
     // saved, and every failure inside it is contained, so an AI or storage
@@ -447,3 +474,32 @@ const decisionExtractorInstructions = `
         - Do not repeat the same decision or question twice.
         - Return {"items":[]} when the transcript contains no decisions or unresolved questions.
     `.trim();
+
+export const deliverWebhook = inngest.createFunction(
+  {
+    id: "webhooks/deliver",
+    retries: 4,
+  },
+  { event: "webhooks/deliver" },
+  async ({ event }) => {
+    const deliveryId = event.data?.deliveryId;
+    if (typeof deliveryId !== "string" || !deliveryId) {
+      throw new NonRetriableError("Missing deliveryId");
+    }
+
+    const result = await executeWebhookDelivery(
+      { store: drizzleWebhookStore },
+      deliveryId
+    );
+
+    if (result.action === "retry") {
+      throw new RetryAfterError(result.errorMessage, result.delayMs);
+    }
+
+    if (result.action === "failed") {
+      throw new NonRetriableError(result.errorMessage);
+    }
+
+    return result;
+  }
+);

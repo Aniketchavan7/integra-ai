@@ -6,6 +6,7 @@ import { meetings, meetingTasks, meetingTaskSuggestions, meetingTaskAudit } from
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 import { canAssignToSelf, nextCompletion, summaryHash, taskInput, taskPriority, taskStatus } from "./task-logic";
 import { extractMeetingTasks } from "./task-extraction";
+import { emitTaskWebhookEvent } from "@/modules/webhooks/server/emit";
 
 async function ownedMeeting(id: string, actor: string) {
   const [m] = await db.select({ id: meetings.id, summary: meetings.summary })
@@ -48,6 +49,10 @@ export const meetingTasksRouter = createTRPCRouter({
       priority: input.priority, dueAt: input.dueAt ? new Date(input.dueAt) : null,
       completedAt: input.status === "completed" ? new Date() : null, changedBy: actor,
     }).returning();
+    await emitTaskWebhookEvent({
+      eventType: "task.created",
+      task,
+    });
     return task;
   }),
   edit: protectedProcedure.input(taskInput.partial().extend({ id: z.string().min(1) })).mutation(async ({ ctx, input }) => {
@@ -66,14 +71,25 @@ export const meetingTasksRouter = createTRPCRouter({
       changedBy: actor, updatedAt: new Date(),
     }).where(and(eq(meetingTasks.id, input.id), eq(meetingTasks.ownerId, actor))).returning();
     if (!task) throw new TRPCError({ code: "CONFLICT" });
+    await emitTaskWebhookEvent({
+      eventType:
+        row.task.status !== "completed" && task.status === "completed"
+          ? "task.completed"
+          : "task.updated",
+      task,
+    });
     return task;
   }),
   remove: protectedProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {
     const [task] = await db.delete(meetingTasks).where(and(
       eq(meetingTasks.id, input.id), eq(meetingTasks.ownerId, ctx.auth.user.id)
-    )).returning({ id: meetingTasks.id });
+    )).returning();
     if (!task) throw new TRPCError({ code: "NOT_FOUND" });
-    return task;
+    await emitTaskWebhookEvent({
+      eventType: "task.deleted",
+      task,
+    });
+    return { id: task.id };
   }),
   history: protectedProcedure.input(z.object({ id: z.string() })).query(async ({ ctx, input }) => {
     const actor = ctx.auth.user.id;
@@ -94,12 +110,26 @@ export const meetingTasksRouter = createTRPCRouter({
       .where(and(eq(meetingTaskSuggestions.id, input.suggestionId), eq(meetingTaskSuggestions.ownerId, actor),
         eq(meetings.userId, actor), eq(meetingTaskSuggestions.status, "pending")));
     if (!suggestion) throw new TRPCError({ code: "NOT_FOUND" });
+    let createdId: string | undefined;
     try {
       const result = await db.execute(sql<{ id: string }>`SELECT accept_meeting_task_suggestion(${input.suggestionId}, ${actor}, ${input.title}, ${input.description ?? null}, ${input.priority}, ${input.dueAt ? new Date(input.dueAt) : null}, ${input.assigneeId ?? null}) AS id`);
-      return { id: result.rows[0]?.id };
+      createdId = typeof result.rows[0]?.id === "string" ? result.rows[0].id : undefined;
     } catch {
       throw new TRPCError({ code: "CONFLICT", message: "Suggestion already resolved or not saved." });
     }
+    if (createdId) {
+      const [acceptedTask] = await db
+        .select()
+        .from(meetingTasks)
+        .where(and(eq(meetingTasks.id, createdId), eq(meetingTasks.ownerId, actor)));
+      if (acceptedTask) {
+        await emitTaskWebhookEvent({
+          eventType: "task.created",
+          task: acceptedTask,
+        });
+      }
+    }
+    return { id: createdId };
   }),
   reject: protectedProcedure.input(z.object({ suggestionId: z.string() })).mutation(async ({ ctx, input }) => {
     const [row] = await db.update(meetingTaskSuggestions)

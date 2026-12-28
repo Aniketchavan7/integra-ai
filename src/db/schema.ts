@@ -8,7 +8,10 @@ import {
   pgEnum,
   real,
   integer,
+<<<<<<< HEAD
   bigint,
+=======
+>>>>>>> 6f30b6c (feat: add authenticated outbound webhook subscriptions for meeting lifecycle events)
   jsonb,
   index,
   uniqueIndex,
@@ -234,6 +237,7 @@ export const meetingTaskAudit = pgTable("meeting_task_audit", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
+<<<<<<< HEAD
 export const meetingMediaAssetType = pgEnum("meeting_media_asset_type", [
   "recording",
   "transcript",
@@ -255,10 +259,26 @@ export const meetingMediaAccessOutcome = pgEnum(
 // change or revocation so previously minted signed URLs cannot be reused.
 export const meetingAccessPolicies = pgTable(
   "meeting_access_policies",
+=======
+// Outbound application webhook subscriptions (issue #222).
+// Scoped to `userId` until organization workspace membership is merged.
+export const webhookDeliveryStatus = pgEnum("webhook_delivery_status", [
+  "pending",
+  "delivering",
+  "succeeded",
+  "retrying",
+  "failed",
+  "cancelled",
+]);
+
+export const webhookSubscriptions = pgTable(
+  "webhook_subscriptions",
+>>>>>>> 6f30b6c (feat: add authenticated outbound webhook subscriptions for meeting lifecycle events)
   {
     id: text("id")
       .primaryKey()
       .$defaultFn(() => nanoid()),
+<<<<<<< HEAD
     meetingId: text("meeting_id")
       .notNull()
       .references(() => meetings.id, { onDelete: "cascade" }),
@@ -283,6 +303,49 @@ export const meetingAccessPolicies = pgTable(
     check(
       "meeting_access_policies_version_positive",
       sql`${table.policyVersion} >= 1`
+=======
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    url: text("url").notNull(),
+    events: text("events").array().notNull(),
+    includeTranscript: boolean("include_transcript").notNull().default(false),
+    active: boolean("active").notNull().default(true),
+    deletedAt: timestamp("deleted_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("webhook_subscriptions_user_active_idx").on(
+      table.userId,
+      table.deletedAt,
+      table.active
+    ),
+  ]
+);
+
+export const webhookSubscriptionSecrets = pgTable(
+  "webhook_subscription_secrets",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references(() => webhookSubscriptions.id, { onDelete: "cascade" }),
+    secretPrefix: text("secret_prefix").notNull(),
+    secretEncrypted: text("secret_encrypted").notNull(),
+    version: integer("version").notNull().default(1),
+    isActive: boolean("is_active").notNull().default(true),
+    revokedAt: timestamp("revoked_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("webhook_subscription_secrets_sub_active_idx").on(
+      table.subscriptionId,
+      table.isActive
+>>>>>>> 6f30b6c (feat: add authenticated outbound webhook subscriptions for meeting lifecycle events)
     ),
   ]
 );
@@ -459,6 +522,88 @@ export const meetingRiskAlerts = pgTable(
     index("meeting_risk_alerts_user_ack_idx").on(
       table.userId,
       table.acknowledgedAt
+    ),
+  ]
+);
+
+export const outboundWebhookEvents = pgTable(
+  "outbound_webhook_events",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    eventType: text("event_type").notNull(),
+    resourceType: text("resource_type").notNull(),
+    resourceId: text("resource_id").notNull(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("outbound_webhook_events_user_idempotency_idx").on(
+      table.userId,
+      table.idempotencyKey
+    ),
+    index("outbound_webhook_events_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+  ]
+);
+
+export const webhookDeliveries = pgTable(
+  "webhook_deliveries",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references(() => webhookSubscriptions.id, { onDelete: "cascade" }),
+    secretId: text("secret_id").references(() => webhookSubscriptionSecrets.id, {
+      onDelete: "set null",
+    }),
+    eventId: text("event_id")
+      .notNull()
+      .references(() => outboundWebhookEvents.id, { onDelete: "cascade" }),
+    idempotencyKey: text("idempotency_key").notNull(),
+    status: webhookDeliveryStatus("status").notNull().default("pending"),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    nextRetryAt: timestamp("next_retry_at"),
+    lockedAt: timestamp("locked_at"),
+    lastAttemptAt: timestamp("last_attempt_at"),
+    deliveredAt: timestamp("delivered_at"),
+    responseStatus: integer("response_status"),
+    responseBodyPreview: text("response_body_preview"),
+    errorMessage: text("error_message"),
+    requestDurationMs: integer("request_duration_ms"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("webhook_deliveries_sub_event_idx").on(
+      table.subscriptionId,
+      table.eventId
+    ),
+    uniqueIndex("webhook_deliveries_idempotency_idx").on(table.idempotencyKey),
+    index("webhook_deliveries_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+    index("webhook_deliveries_status_retry_idx").on(
+      table.status,
+      table.nextRetryAt
+    ),
+    index("webhook_deliveries_status_locked_idx").on(
+      table.status,
+      table.lockedAt
     ),
   ]
 );

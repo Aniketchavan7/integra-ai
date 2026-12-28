@@ -74,6 +74,7 @@ import {
   RISK_STATUSES,
   riskAlertPreferencesSchema,
 } from "./risk-detection";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
 
 const decisionItemSelection = {
   ...getTableColumns(meetingDecisionItems),
@@ -153,6 +154,11 @@ export const meetingsRouter = createTRPCRouter({
         console.error("Failed to dispatch meeting summary retry", { meetingId: claimedMeeting.id, error });
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Unable to retry summary processing" });
       }
+
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.processing",
+        meeting: claimedMeeting,
+      });
 
       return { status: "processing" as const };
     }),
@@ -947,6 +953,11 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.cancelled",
+        meeting: cancelledMeeting,
+      });
+
       return redactMeetingMediaFields(cancelledMeeting);
     }),
   remove: protectedProcedure
@@ -965,6 +976,11 @@ export const meetingsRouter = createTRPCRouter({
           message: "Meeting not found",
         });
       }
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.deleted",
+        meeting: removedMeeting,
+      });
+
       return redactMeetingMediaFields(removedMeeting);
     }),
   update: protectedProcedure
@@ -1048,6 +1064,11 @@ export const meetingsRouter = createTRPCRouter({
           message: agentChanged ? "Agent not found" : "Meeting not found",
         });
       }
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.updated",
+        meeting: updatedMeeting,
+      });
+
       return redactMeetingMediaFields(updatedMeeting);
     }),
   create: protectedProcedure
@@ -1141,6 +1162,11 @@ export const meetingsRouter = createTRPCRouter({
         if (!createdMeeting) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
         }
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.created",
+          meeting: createdMeeting,
+        });
+
         return redactMeetingMediaFields(createdMeeting);
       } catch (error) {
         try {

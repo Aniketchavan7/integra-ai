@@ -1,0 +1,780 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  encryptWebhookSecret,
+  generateWebhookSecret,
+  verifyWebhookSignature,
+} from "../server/crypto";
+import {
+  executeWebhookDelivery,
+  publishWebhookEvent,
+  type DeliveryContext,
+  type DeliveryUpdatePatch,
+  type StoredSubscription,
+  type StoredSubscriptionSecret,
+  type StoredWebhookDelivery,
+  type StoredWebhookEvent,
+  type WebhookDeliveryStore,
+} from "../server/delivery";
+import {
+  buildDeliveredPayload,
+  computeRetryDelayMs,
+} from "../server/payload";
+import type { WebhookEventType } from "../schemas";
+import type { HttpDispatchRequest } from "../server/ssrf";
+
+const TEST_ENCRYPTION_KEY = "unit-test-webhook-encryption-key";
+
+class InMemoryWebhookStore implements WebhookDeliveryStore {
+  subscriptions = new Map<string, StoredSubscription>();
+  secrets = new Map<string, StoredSubscriptionSecret>();
+  events = new Map<string, StoredWebhookEvent>();
+  deliveries = new Map<string, StoredWebhookDelivery>();
+
+  addSubscription(params: {
+    id: string;
+    userId: string;
+    url: string;
+    events: WebhookEventType[];
+    includeTranscript?: boolean;
+    active?: boolean;
+  }): { subscription: StoredSubscription; secret: string; secretId: string } {
+    const subscription: StoredSubscription = {
+      id: params.id,
+      userId: params.userId,
+      url: params.url,
+      events: params.events,
+      includeTranscript: params.includeTranscript ?? false,
+      active: params.active ?? true,
+      deletedAt: null,
+    };
+    this.subscriptions.set(subscription.id, subscription);
+
+    const { secret } = generateWebhookSecret();
+    const secretId = `sec_${params.id}_1`;
+    this.secrets.set(secretId, {
+      id: secretId,
+      subscriptionId: subscription.id,
+      secretEncrypted: encryptWebhookSecret(secret, TEST_ENCRYPTION_KEY),
+      version: 1,
+      isActive: true,
+      revokedAt: null,
+    });
+
+    return { subscription, secret, secretId };
+  }
+
+  rotateSecret(subscriptionId: string): { newSecret: string; newSecretId: string } {
+    const now = new Date();
+    let maxVersion = 0;
+    for (const sec of this.secrets.values()) {
+      if (sec.subscriptionId === subscriptionId) {
+        maxVersion = Math.max(maxVersion, sec.version);
+        if (sec.isActive) {
+          sec.isActive = false;
+          sec.revokedAt = now;
+        }
+      }
+    }
+    for (const delivery of this.deliveries.values()) {
+      if (
+        delivery.subscriptionId === subscriptionId &&
+        (delivery.status === "pending" || delivery.status === "retrying")
+      ) {
+        delivery.status = "cancelled";
+        delivery.errorMessage = "Subscription secret rotated";
+        delivery.nextRetryAt = null;
+      }
+    }
+    const { secret } = generateWebhookSecret();
+    const newSecretId = `sec_${subscriptionId}_${maxVersion + 1}`;
+    this.secrets.set(newSecretId, {
+      id: newSecretId,
+      subscriptionId,
+      secretEncrypted: encryptWebhookSecret(secret, TEST_ENCRYPTION_KEY),
+      version: maxVersion + 1,
+      isActive: true,
+      revokedAt: null,
+    });
+    return { newSecret: secret, newSecretId };
+  }
+
+  deleteSubscription(subscriptionId: string): void {
+    const sub = this.subscriptions.get(subscriptionId);
+    if (!sub) return;
+    const now = new Date();
+    sub.deletedAt = now;
+    sub.active = false;
+    for (const sec of this.secrets.values()) {
+      if (sec.subscriptionId === subscriptionId && sec.isActive) {
+        sec.isActive = false;
+        sec.revokedAt = now;
+      }
+    }
+  }
+
+  async insertEventIfNew(input: {
+    id: string;
+    userId: string;
+    eventType: WebhookEventType;
+    resourceType: "meeting" | "task";
+    resourceId: string;
+    idempotencyKey: string;
+    payload: Record<string, unknown>;
+  }): Promise<StoredWebhookEvent | null> {
+    for (const existing of this.events.values()) {
+      if (
+        existing.userId === input.userId &&
+        existing.idempotencyKey === input.idempotencyKey
+      ) {
+        return null;
+      }
+    }
+    const row: StoredWebhookEvent = { ...input };
+    this.events.set(row.id, row);
+    return row;
+  }
+
+  async findMatchingSubscriptions(
+    userId: string,
+    eventType: WebhookEventType
+  ) {
+    const matches: Array<{ id: string; activeSecretId: string }> = [];
+    for (const sub of this.subscriptions.values()) {
+      if (
+        sub.userId !== userId ||
+        sub.deletedAt !== null ||
+        !sub.active ||
+        !sub.events.includes(eventType)
+      ) {
+        continue;
+      }
+      const activeSecret = [...this.secrets.values()].find(
+        (sec) =>
+          sec.subscriptionId === sub.id &&
+          sec.isActive &&
+          sec.revokedAt === null
+      );
+      if (activeSecret) {
+        matches.push({ id: sub.id, activeSecretId: activeSecret.id });
+      }
+    }
+    return matches;
+  }
+
+  async insertDeliveryIfNew(input: {
+    id: string;
+    userId: string;
+    subscriptionId: string;
+    secretId: string;
+    eventId: string;
+    idempotencyKey: string;
+    maxAttempts: number;
+  }): Promise<StoredWebhookDelivery | null> {
+    for (const existing of this.deliveries.values()) {
+      if (
+        (existing.subscriptionId === input.subscriptionId &&
+          existing.eventId === input.eventId) ||
+        existing.idempotencyKey === input.idempotencyKey
+      ) {
+        return null;
+      }
+    }
+    const row: StoredWebhookDelivery = {
+      id: input.id,
+      userId: input.userId,
+      subscriptionId: input.subscriptionId,
+      secretId: input.secretId,
+      eventId: input.eventId,
+      idempotencyKey: input.idempotencyKey,
+      status: "pending",
+      attemptCount: 0,
+      maxAttempts: input.maxAttempts,
+      nextRetryAt: null,
+      lastAttemptAt: null,
+      deliveredAt: null,
+      responseStatus: null,
+      responseBodyPreview: null,
+      errorMessage: null,
+      requestDurationMs: null,
+    };
+    this.deliveries.set(row.id, row);
+    return row;
+  }
+
+  async loadDeliveryContext(deliveryId: string): Promise<DeliveryContext | null> {
+    const delivery = this.deliveries.get(deliveryId);
+    if (!delivery) return null;
+    return {
+      delivery: { ...delivery },
+      event: this.events.get(delivery.eventId) ?? null,
+      subscription: this.subscriptions.get(delivery.subscriptionId) ?? null,
+      secret: delivery.secretId
+        ? this.secrets.get(delivery.secretId) ?? null
+        : null,
+    };
+  }
+
+  async claimDeliveryAttempt(
+    deliveryId: string,
+    expectedAttemptCount: number,
+    nextAttemptCount: number,
+    attemptedAt: Date
+  ): Promise<boolean> {
+    const row = this.deliveries.get(deliveryId);
+    if (!row) return false;
+    if (
+      row.attemptCount !== expectedAttemptCount ||
+      (row.status !== "pending" && row.status !== "retrying")
+    ) {
+      return false;
+    }
+    row.status = "delivering";
+    row.attemptCount = nextAttemptCount;
+    row.lastAttemptAt = attemptedAt;
+    return true;
+  }
+
+  async finishDeliveryAttempt(
+    deliveryId: string,
+    patch: DeliveryUpdatePatch
+  ): Promise<void> {
+    const row = this.deliveries.get(deliveryId);
+    if (!row) return;
+    if (row.status === "cancelled" && patch.status !== "cancelled") return;
+    row.status = patch.status;
+    if (patch.nextRetryAt !== undefined) row.nextRetryAt = patch.nextRetryAt;
+    if (patch.deliveredAt !== undefined) row.deliveredAt = patch.deliveredAt;
+    if (patch.responseStatus !== undefined)
+      row.responseStatus = patch.responseStatus;
+    if (patch.responseBodyPreview !== undefined)
+      row.responseBodyPreview = patch.responseBodyPreview;
+    if (patch.errorMessage !== undefined) row.errorMessage = patch.errorMessage;
+    if (patch.requestDurationMs !== undefined)
+      row.requestDurationMs = patch.requestDurationMs;
+  }
+}
+
+const publicLookup = async () => [{ address: "93.184.216.34", family: 4 as const }];
+
+describe("webhook publishing, signing, redaction, retries, rotation, and deletion", () => {
+  it("scopes deliveries to workspace userId and signs per subscription", async () => {
+    const store = new InMemoryWebhookStore();
+    const subA1 = store.addSubscription({
+      id: "sub_a1",
+      userId: "user_a",
+      url: "https://a1.example.com/hook",
+      events: ["meeting.completed"],
+    });
+    const subA2 = store.addSubscription({
+      id: "sub_a2",
+      userId: "user_a",
+      url: "https://a2.example.com/hook",
+      events: ["meeting.completed"],
+      includeTranscript: true,
+    });
+    store.addSubscription({
+      id: "sub_b1",
+      userId: "user_b",
+      url: "https://b1.example.com/hook",
+      events: ["meeting.completed"],
+    });
+
+    const queued: string[] = [];
+    const published = await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async (items) => {
+          queued.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_a",
+        eventType: "meeting.completed",
+        resourceType: "meeting",
+        resourceId: "mtg_1",
+        idempotencyKey: "meeting.completed:mtg_1:1",
+        data: {
+          meetingId: "mtg_1",
+          name: "Weekly Sync",
+          status: "completed",
+          hasTranscript: true,
+          transcriptUrl: "https://cdn.example.com/transcript.jsonl",
+          transcriptText: "Alice: Let's ship Friday.",
+        },
+      }
+    );
+
+    assert.equal(published.created, true);
+    assert.equal(published.deliveriesCreated, 2);
+    assert.equal(queued.length, 2);
+
+    const captured = new Map<string, HttpDispatchRequest>();
+    const fixedNow = new Date("2026-12-28T12:00:00.000Z");
+
+    for (const deliveryId of queued) {
+      const outcome = await executeWebhookDelivery(
+        {
+          store,
+          lookup: publicLookup,
+          encryptionKey: TEST_ENCRYPTION_KEY,
+          now: () => fixedNow,
+          transport: async (req) => {
+            captured.set(req.url.hostname, req);
+            return { statusCode: 200, bodyPreview: "ok", durationMs: 25 };
+          },
+        },
+        deliveryId
+      );
+      assert.deepEqual(outcome, { action: "succeeded", statusCode: 200 });
+    }
+
+    // user_b was never targeted
+    assert.equal(captured.has("b1.example.com"), false);
+
+    // Distinct signatures per subscription + transcript redaction default
+    const reqA1 = captured.get("a1.example.com")!;
+    const reqA2 = captured.get("a2.example.com")!;
+    assert.notEqual(
+      reqA1.headers["X-Integra-Signature"],
+      reqA2.headers["X-Integra-Signature"]
+    );
+
+    const nowSec = Math.floor(fixedNow.getTime() / 1000);
+    assert.equal(
+      verifyWebhookSignature(
+        reqA1.body,
+        reqA1.headers["X-Integra-Signature"],
+        subA1.secret,
+        { nowSeconds: nowSec }
+      ).valid,
+      true
+    );
+    assert.equal(
+      verifyWebhookSignature(
+        reqA1.body,
+        reqA1.headers["X-Integra-Signature"],
+        subA2.secret,
+        { nowSeconds: nowSec }
+      ).valid,
+      false
+    );
+    assert.equal(
+      verifyWebhookSignature(
+        reqA2.body,
+        reqA2.headers["X-Integra-Signature"],
+        subA2.secret,
+        { nowSeconds: nowSec }
+      ).valid,
+      true
+    );
+
+    const parsedA1 = JSON.parse(reqA1.body);
+    const parsedA2 = JSON.parse(reqA2.body);
+    assert.equal(parsedA1.data.hasTranscript, true);
+    assert.equal(parsedA1.data.transcriptUrl, null);
+    assert.equal(parsedA1.data.transcriptText, null);
+    assert.equal(parsedA1.data.transcriptRedacted, true);
+
+    assert.equal(
+      parsedA2.data.transcriptUrl,
+      "https://cdn.example.com/transcript.jsonl"
+    );
+    assert.equal(parsedA2.data.transcriptText, "Alice: Let's ship Friday.");
+    assert.equal(parsedA2.data.transcriptRedacted, false);
+  });
+
+  it("redacts nested transcript fields unless explicitly subscribed", () => {
+    const redacted = buildDeliveredPayload(
+      {
+        id: "evt_1",
+        type: "meeting.transcription_ready",
+        data: {
+          hasTranscript: true,
+          transcriptUrl: "https://secret.example.com/t.jsonl",
+          nested: { sourceEvidence: "Quoted private speech" },
+        },
+      },
+      { includeTranscript: false }
+    ) as { data: Record<string, unknown> };
+
+    assert.equal(redacted.data.transcriptUrl, null);
+    assert.equal(
+      (redacted.data.nested as Record<string, unknown>).sourceEvidence,
+      null
+    );
+    assert.equal(redacted.data.transcriptRedacted, true);
+  });
+
+  it("deduplicates repeated events and concurrent delivery claims", async () => {
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_dedupe",
+      userId: "user_1",
+      url: "https://dedupe.example.com/hook",
+      events: ["task.created"],
+    });
+
+    const queued: string[] = [];
+    const first = await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async (items) => {
+          queued.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "task.created",
+        resourceType: "task",
+        resourceId: "task_1",
+        idempotencyKey: "task.created:task_1:unique",
+        data: { taskId: "task_1", title: "Follow up" },
+      }
+    );
+
+    const duplicate = await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async (items) => {
+          queued.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "task.created",
+        resourceType: "task",
+        resourceId: "task_1",
+        idempotencyKey: "task.created:task_1:unique",
+        data: { taskId: "task_1", title: "Follow up" },
+      }
+    );
+
+    assert.equal(first.created, true);
+    assert.equal(first.deliveriesCreated, 1);
+    assert.equal(duplicate.created, false);
+    assert.equal(duplicate.deliveriesCreated, 0);
+    assert.equal(queued.length, 1);
+
+    let sendCount = 0;
+    const [r1, r2] = await Promise.all([
+      executeWebhookDelivery(
+        {
+          store,
+          lookup: publicLookup,
+          encryptionKey: TEST_ENCRYPTION_KEY,
+          transport: async () => {
+            sendCount++;
+            return { statusCode: 200, bodyPreview: "ok", durationMs: 5 };
+          },
+        },
+        queued[0]
+      ),
+      executeWebhookDelivery(
+        {
+          store,
+          lookup: publicLookup,
+          encryptionKey: TEST_ENCRYPTION_KEY,
+          transport: async () => {
+            sendCount++;
+            return { statusCode: 200, bodyPreview: "ok", durationMs: 5 };
+          },
+        },
+        queued[0]
+      ),
+    ]);
+
+    assert.equal(sendCount, 1);
+    const actions = [r1.action, r2.action].sort();
+    assert.deepEqual(actions, ["skipped", "succeeded"]);
+  });
+
+  it("retries with exponential backoff preserving idempotency keys and stops after maxAttempts or 4xx", async () => {
+    assert.equal(
+      computeRetryDelayMs(1, { baseDelayMs: 1000, maxDelayMs: 10000, jitterRatio: 0 }),
+      1000
+    );
+    assert.equal(
+      computeRetryDelayMs(2, { baseDelayMs: 1000, maxDelayMs: 10000, jitterRatio: 0 }),
+      2000
+    );
+    assert.equal(
+      computeRetryDelayMs(3, { baseDelayMs: 1000, maxDelayMs: 10000, jitterRatio: 0 }),
+      4000
+    );
+    assert.equal(
+      computeRetryDelayMs(5, { baseDelayMs: 1000, maxDelayMs: 10000, jitterRatio: 0 }),
+      10000
+    );
+
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_retry",
+      userId: "user_1",
+      url: "https://retry.example.com/hook",
+      events: ["meeting.started", "meeting.ended"],
+    });
+
+    const queued: string[] = [];
+    await publishWebhookEvent(
+      {
+        store,
+        maxAttempts: 3,
+        enqueueDeliveries: async (items) => {
+          queued.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.started",
+        resourceType: "meeting",
+        resourceId: "mtg_retry",
+        idempotencyKey: "meeting.started:mtg_retry:1",
+        data: { meetingId: "mtg_retry" },
+      }
+    );
+
+    const deliveryId = queued[0];
+    const seenDeliveryHeaders: string[] = [];
+    let attempt = 0;
+
+    const retryDeps = {
+      store,
+      lookup: publicLookup,
+      encryptionKey: TEST_ENCRYPTION_KEY,
+      retryOptions: { baseDelayMs: 1_000, maxDelayMs: 30_000, jitterRatio: 0 },
+      transport: async (req: HttpDispatchRequest) => {
+        attempt++;
+        seenDeliveryHeaders.push(req.headers["X-Integra-Delivery"]);
+        if (attempt < 3) {
+          return { statusCode: 503, bodyPreview: "unavailable", durationMs: 10 };
+        }
+        return { statusCode: 200, bodyPreview: "recovered", durationMs: 15 };
+      },
+    };
+
+    const res1 = await executeWebhookDelivery(retryDeps, deliveryId);
+    assert.equal(res1.action, "retry");
+    if (res1.action === "retry") assert.equal(res1.delayMs, 1_000);
+
+    const res2 = await executeWebhookDelivery(retryDeps, deliveryId);
+    assert.equal(res2.action, "retry");
+    if (res2.action === "retry") assert.equal(res2.delayMs, 2_000);
+
+    const res3 = await executeWebhookDelivery(retryDeps, deliveryId);
+    assert.deepEqual(res3, { action: "succeeded", statusCode: 200 });
+
+    assert.equal(seenDeliveryHeaders.length, 3);
+    assert.equal(new Set(seenDeliveryHeaders).size, 1);
+
+    // Non-retryable 400 and 302 redirect must fail immediately
+    const queuedPermanent: string[] = [];
+    await publishWebhookEvent(
+      {
+        store,
+        maxAttempts: 5,
+        enqueueDeliveries: async (items) => {
+          queuedPermanent.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.ended",
+        resourceType: "meeting",
+        resourceId: "mtg_400",
+        idempotencyKey: "meeting.ended:mtg_400:1",
+        data: { meetingId: "mtg_400" },
+      }
+    );
+
+    const permOutcome = await executeWebhookDelivery(
+      {
+        store,
+        lookup: publicLookup,
+        encryptionKey: TEST_ENCRYPTION_KEY,
+        transport: async () => ({
+          statusCode: 302,
+          bodyPreview: "redirect",
+          durationMs: 4,
+        }),
+      },
+      queuedPermanent[0]
+    );
+    assert.equal(permOutcome.action, "failed");
+    assert.equal(store.deliveries.get(queuedPermanent[0])?.attemptCount, 1);
+  });
+
+  it("stops pending sends on secret rotation and signs future events with new secret", async () => {
+    const store = new InMemoryWebhookStore();
+    const { secret: oldSecret } = store.addSubscription({
+      id: "sub_rot",
+      userId: "user_1",
+      url: "https://rotate.example.com/hook",
+      events: ["meeting.created"],
+    });
+
+    const queuedBefore: string[] = [];
+    await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async (items) => {
+          queuedBefore.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.created",
+        resourceType: "meeting",
+        resourceId: "mtg_before",
+        idempotencyKey: "meeting.created:mtg_before:1",
+        data: { meetingId: "mtg_before" },
+      }
+    );
+
+    const { newSecret } = store.rotateSecret("sub_rot");
+
+    let sent = 0;
+    const oldResult = await executeWebhookDelivery(
+      {
+        store,
+        lookup: publicLookup,
+        encryptionKey: TEST_ENCRYPTION_KEY,
+        transport: async () => {
+          sent++;
+          return { statusCode: 200, bodyPreview: "ok", durationMs: 5 };
+        },
+      },
+      queuedBefore[0]
+    );
+
+    assert.equal(sent, 0);
+    assert.equal(oldResult.action, "skipped");
+    assert.equal(store.deliveries.get(queuedBefore[0])?.status, "cancelled");
+
+    // New event after rotation delivers and signs with newSecret only
+    const queuedAfter: string[] = [];
+    await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async (items) => {
+          queuedAfter.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.created",
+        resourceType: "meeting",
+        resourceId: "mtg_after",
+        idempotencyKey: "meeting.created:mtg_after:1",
+        data: { meetingId: "mtg_after" },
+      }
+    );
+
+    let capturedReq: HttpDispatchRequest | null = null;
+    const now = new Date("2026-12-28T13:00:00.000Z");
+    const afterResult = await executeWebhookDelivery(
+      {
+        store,
+        lookup: publicLookup,
+        encryptionKey: TEST_ENCRYPTION_KEY,
+        now: () => now,
+        transport: async (req) => {
+          capturedReq = req;
+          return { statusCode: 200, bodyPreview: "ok", durationMs: 8 };
+        },
+      },
+      queuedAfter[0]
+    );
+
+    assert.deepEqual(afterResult, { action: "succeeded", statusCode: 200 });
+    assert.ok(capturedReq);
+    const req = capturedReq as HttpDispatchRequest;
+    const nowSec = Math.floor(now.getTime() / 1000);
+    assert.equal(
+      verifyWebhookSignature(
+        req.body,
+        req.headers["X-Integra-Signature"],
+        newSecret,
+        { nowSeconds: nowSec }
+      ).valid,
+      true
+    );
+    assert.equal(
+      verifyWebhookSignature(
+        req.body,
+        req.headers["X-Integra-Signature"],
+        oldSecret,
+        { nowSeconds: nowSec }
+      ).valid,
+      false
+    );
+  });
+
+  it("stops queued and future sends when an endpoint is deleted", async () => {
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_del",
+      userId: "user_1",
+      url: "https://delete.example.com/hook",
+      events: ["meeting.cancelled"],
+    });
+
+    const queued: string[] = [];
+    await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async (items) => {
+          queued.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.cancelled",
+        resourceType: "meeting",
+        resourceId: "mtg_del",
+        idempotencyKey: "meeting.cancelled:mtg_del:1",
+        data: { meetingId: "mtg_del" },
+      }
+    );
+
+    store.deleteSubscription("sub_del");
+
+    let sent = 0;
+    const result = await executeWebhookDelivery(
+      {
+        store,
+        lookup: publicLookup,
+        encryptionKey: TEST_ENCRYPTION_KEY,
+        transport: async () => {
+          sent++;
+          return { statusCode: 200, bodyPreview: "ok", durationMs: 5 };
+        },
+      },
+      queued[0]
+    );
+
+    assert.equal(sent, 0);
+    assert.equal(result.action, "cancelled");
+    assert.equal(store.deliveries.get(queued[0])?.status, "cancelled");
+
+    const afterDelete = await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async () => {
+          throw new Error("Should not enqueue after deletion");
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.cancelled",
+        resourceType: "meeting",
+        resourceId: "mtg_del_2",
+        idempotencyKey: "meeting.cancelled:mtg_del_2:1",
+        data: { meetingId: "mtg_del_2" },
+      }
+    );
+
+    assert.equal(afterDelete.deliveriesCreated, 0);
+  });
+});
