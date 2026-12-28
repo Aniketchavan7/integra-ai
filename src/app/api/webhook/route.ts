@@ -13,7 +13,14 @@ import {
 } from "@stream-io/node-sdk";
 
 import { db } from "@/db";
-import { agents, meetings, user, webhookEvents } from "@/db/schema";
+import {
+  agents,
+  meetingDeletionRequests,
+  meetings,
+  user,
+  webhookEvents,
+} from "@/db/schema";
+import { shouldSkipWebhookForRetention } from "@/modules/retention/server/policy-logic";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
@@ -164,6 +171,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     if (!existingMeeting) {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
     }
+    if (existingMeeting.redactedAt) {
+      return NextResponse.json({
+        status: "skipped",
+        reason: "meeting_redacted",
+      });
+    }
     if (!existingMeeting.agentId) {
       return NextResponse.json({ skipped: true });
     }
@@ -276,6 +289,49 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       );
     }
 
+    const [existingMeeting] = await db
+      .select({
+        id: meetings.id,
+        transcriptPurgedAt: meetings.transcriptPurgedAt,
+        recordingPurgedAt: meetings.recordingPurgedAt,
+        redactedAt: meetings.redactedAt,
+      })
+      .from(meetings)
+      .where(eq(meetings.id, meetingId));
+
+    const activeDeletions = await db
+      .select({ scope: meetingDeletionRequests.scope })
+      .from(meetingDeletionRequests)
+      .where(
+        and(
+          eq(meetingDeletionRequests.targetMeetingId, meetingId),
+          inArray(meetingDeletionRequests.status, [
+            "pending",
+            "in_progress",
+            "completed",
+            "partial_failure",
+          ])
+        )
+      );
+
+    const retentionCheck = shouldSkipWebhookForRetention(
+      existingMeeting ?? null,
+      activeDeletions.map((d) => d.scope)
+    );
+
+    if (retentionCheck.skipTranscript) {
+      if (!existingMeeting && activeDeletions.length === 0) {
+        return NextResponse.json(
+          { error: "Meeting not found" },
+          { status: 404 }
+        );
+      }
+      return NextResponse.json({
+        status: "skipped",
+        reason: retentionCheck.reason,
+      });
+    }
+
     const [updatedMeeting] = await db
       .update(meetings)
       .set({
@@ -314,6 +370,49 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       );
     }
 
+    const [existingMeeting] = await db
+      .select({
+        id: meetings.id,
+        transcriptPurgedAt: meetings.transcriptPurgedAt,
+        recordingPurgedAt: meetings.recordingPurgedAt,
+        redactedAt: meetings.redactedAt,
+      })
+      .from(meetings)
+      .where(eq(meetings.id, meetingId));
+
+    const activeDeletions = await db
+      .select({ scope: meetingDeletionRequests.scope })
+      .from(meetingDeletionRequests)
+      .where(
+        and(
+          eq(meetingDeletionRequests.targetMeetingId, meetingId),
+          inArray(meetingDeletionRequests.status, [
+            "pending",
+            "in_progress",
+            "completed",
+            "partial_failure",
+          ])
+        )
+      );
+
+    const retentionCheck = shouldSkipWebhookForRetention(
+      existingMeeting ?? null,
+      activeDeletions.map((d) => d.scope)
+    );
+
+    if (retentionCheck.skipRecording) {
+      if (!existingMeeting && activeDeletions.length === 0) {
+        return NextResponse.json(
+          { error: "Meeting not found" },
+          { status: 404 }
+        );
+      }
+      return NextResponse.json({
+        status: "skipped",
+        reason: retentionCheck.reason,
+      });
+    }
+
     const [updatedMeeting] = await db
       .update(meetings)
       .set({
@@ -346,6 +445,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
 
     if (!existingMeeting) {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+    }
+    if (existingMeeting.redactedAt) {
+      return NextResponse.json({
+        status: "skipped",
+        reason: "meeting_redacted",
+      });
     }
     if (!existingMeeting.agentId) {
       return NextResponse.json({ skipped: true });

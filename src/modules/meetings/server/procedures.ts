@@ -18,7 +18,18 @@ import {
 } from "drizzle-orm";
 
 import { db } from "@/db";
-import { agents, meetingDecisionItems, meetings, user } from "@/db/schema";
+import {
+  agents,
+  meetingDecisionItems,
+  meetingDeletionAudit,
+  meetingDeletionRequests,
+  meetings,
+  user,
+} from "@/db/schema";
+import { createInitialStepStates } from "@/modules/retention/server/policy-logic";
+import { executeDeletionRequest } from "@/modules/retention/server/deletion-executor";
+import { createDrizzleDeletionStore } from "@/modules/retention/server/drizzle-store";
+import { createStreamAssetDeleter } from "@/modules/retention/server/stream-assets";
 import { streamVideo } from "@/lib/stream-video";
 import { generateAvatarUri } from "@/lib/avatar";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
@@ -515,20 +526,78 @@ export const meetingsRouter = createTRPCRouter({
   remove: protectedProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
-      const [removedMeeting] = await db
-        .delete(meetings)
+      const userId = ctx.auth.user.id;
+      const [existingMeeting] = await db
+        .select()
+        .from(meetings)
         .where(
-          and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
-        )
-        .returning();
+          and(eq(meetings.id, input.id), eq(meetings.userId, userId))
+        );
 
-      if (!removedMeeting) {
+      if (!existingMeeting) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Meeting not found",
         });
       }
-      return removedMeeting;
+
+      if (existingMeeting.legalHold) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Meeting is under legal hold and cannot be deleted until the hold is released.",
+        });
+      }
+
+      const [createdRequest] = await db
+        .insert(meetingDeletionRequests)
+        .values({
+          userId,
+          meetingId: existingMeeting.id,
+          targetMeetingId: existingMeeting.id,
+          targetMeetingName: existingMeeting.name,
+          scope: "meeting",
+          trigger: "manual",
+          status: "pending",
+          idempotencyKey: `manual:${nanoid()}`,
+          stepStates: createInitialStepStates("meeting"),
+        })
+        .returning();
+
+      await db.insert(meetingDeletionAudit).values({
+        userId,
+        actorId: userId,
+        meetingId: existingMeeting.id,
+        targetMeetingId: existingMeeting.id,
+        targetMeetingName: existingMeeting.name,
+        deletionRequestId: createdRequest.id,
+        action: "deletion_requested",
+        status: "pending",
+        details: { scope: "meeting", trigger: "manual", via: "meetings.remove" },
+      });
+
+      const result = await executeDeletionRequest(
+        {
+          store: createDrizzleDeletionStore(),
+          provider: createStreamAssetDeleter(),
+        },
+        {
+          requestId: createdRequest.id,
+          userId,
+          actorId: userId,
+        }
+      );
+
+      if (!result.request || result.request.status !== "completed") {
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message:
+            result.request?.lastError ||
+            "Meeting deletion failed partway through. Retry from Settings > Retention & Deletion.",
+        });
+      }
+
+      return existingMeeting;
     }),
   update: protectedProcedure
     .input(meetingsUpdateSchema)
@@ -692,6 +761,12 @@ export const meetingsRouter = createTRPCRouter({
               summary: sql`null::text`.as("summary"),
               createdAt: sql`now()`.as("created_at"),
               updatedAt: sql`now()`.as("updated_at"),
+              legalHold: sql`false`.as("legal_hold"),
+              legalHoldReason: sql`null::text`.as("legal_hold_reason"),
+              legalHoldSetAt: sql`null::timestamp`.as("legal_hold_set_at"),
+              transcriptPurgedAt: sql`null::timestamp`.as("transcript_purged_at"),
+              recordingPurgedAt: sql`null::timestamp`.as("recording_purged_at"),
+              redactedAt: sql`null::timestamp`.as("redacted_at"),
             })
             .from(agents)
             .where(and(

@@ -193,16 +193,32 @@ export const CompletedState = ({ data }: Props) => {
         </TabsContent>
 
         <TabsContent value="transcript">
-          <Transcript
-            meetingId={data.id}
-            currentTimeMs={currentTimeMs}
-            onTimestampClick={handleTimestampClick}
-          />
+          {data.transcriptPurgedAt ? (
+            <div className="bg-white rounded-lg border px-4 py-5">
+              <p className="text-sm text-muted-foreground">
+                Transcript was purged on{" "}
+                {format(new Date(data.transcriptPurgedAt), "PPP p")} per
+                retention/deletion policy.
+              </p>
+            </div>
+          ) : (
+            <Transcript
+              meetingId={data.id}
+              currentTimeMs={currentTimeMs}
+              onTimestampClick={handleTimestampClick}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="recording" forceMount>
           <div className="bg-white rounded-lg border px-4 py-5">
-            {data.recordingUrl ? (
+            {data.recordingPurgedAt ? (
+              <p className="text-sm text-muted-foreground">
+                Recording was deleted on{" "}
+                {format(new Date(data.recordingPurgedAt), "PPP p")} per
+                retention/deletion policy.
+              </p>
+            ) : data.recordingUrl ? (
               <video
                 ref={videoRef}
                 src={data.recordingUrl}
@@ -280,7 +296,13 @@ export const CompletedState = ({ data }: Props) => {
               </Badge>
 
               <div>
-                <Markdown
+                {data.redactedAt ? (
+                  <p className="text-sm text-muted-foreground">
+                    Meeting summary and assets were redacted on{" "}
+                    {format(new Date(data.redactedAt), "PPP p")}.
+                  </p>
+                ) : (
+                  <Markdown
                   components={{
                     h1: (props) => (
                       <h1 className="text-2xl font-medium mb-6" {...props} />
@@ -326,6 +348,7 @@ export const CompletedState = ({ data }: Props) => {
                 >
                   {data.summary}
                 </Markdown>
+                )}
               </div>
             </div>
           </div>

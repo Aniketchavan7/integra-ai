@@ -1,11 +1,24 @@
 import { and, eq, inArray } from "drizzle-orm";
+import { NonRetriableError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
 import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
 import { db } from "@/db";
-import { agents, meetingDecisionItems, meetings, user } from "@/db/schema";
+import {
+  agents,
+  meetingDecisionItems,
+  meetings,
+  retentionPolicies,
+  user,
+} from "@/db/schema";
 import { inngest } from "@/inngest/client";
 import { toSummaryStepError } from "@/inngest/summary-step-error";
+import {
+  executeDeletionRequest,
+  runRetentionSweepForPolicy,
+} from "@/modules/retention/server/deletion-executor";
+import { createDrizzleDeletionStore } from "@/modules/retention/server/drizzle-store";
+import { createStreamAssetDeleter } from "@/modules/retention/server/stream-assets";
 
 import {
   fetchTranscriptText,
@@ -274,3 +287,112 @@ const decisionExtractorInstructions = `
         - Do not repeat the same decision or question twice.
         - Return {"items":[]} when the transcript contains no decisions or unresolved questions.
     `.trim();
+
+export const meetingsDeletionProcessor = inngest.createFunction(
+  {
+    id: "meetings/deletion",
+    retries: 3,
+  },
+  { event: "meetings/deletion.requested" },
+  async ({ event, step }) => {
+    const { requestId, userId, scheduledFor } = event.data as {
+      requestId: string;
+      userId: string;
+      scheduledFor?: string | null;
+    };
+
+    if (scheduledFor) {
+      const targetTime = new Date(scheduledFor);
+      if (Number.isFinite(targetTime.getTime()) && targetTime.getTime() > Date.now()) {
+        await step.sleepUntil("wait-until-scheduled", targetTime);
+      }
+    }
+
+    return step.run("execute-deletion", async () => {
+      const store = createDrizzleDeletionStore();
+      const existing = await store.getDeletionRequest(requestId, userId);
+
+      if (
+        !existing ||
+        existing.status === "cancelled" ||
+        existing.status === "completed"
+      ) {
+        return {
+          status: existing?.status ?? "not_found",
+          skipped: true,
+        };
+      }
+
+      const result = await executeDeletionRequest(
+        {
+          store,
+          provider: createStreamAssetDeleter(),
+        },
+        {
+          requestId,
+          userId,
+          actorId: null,
+        }
+      );
+
+      if (result.request?.status === "failed") {
+        if (result.request.lastError?.toLowerCase().includes("legal hold")) {
+          throw new NonRetriableError(result.request.lastError);
+        }
+        throw new Error(
+          result.request.lastError ?? "Meeting deletion failed"
+        );
+      }
+
+      if (result.request?.status === "partial_failure") {
+        throw new Error(
+          result.request.lastError ??
+            "Meeting deletion encountered a partial provider failure"
+        );
+      }
+
+      return {
+        status: result.request?.status ?? "unknown",
+        claimed: result.claimed,
+      };
+    });
+  }
+);
+
+export const meetingsRetentionSweep = inngest.createFunction(
+  {
+    id: "meetings/retention-sweep",
+    retries: 1,
+  },
+  { cron: "0 2 * * *" },
+  async ({ step }) => {
+    const activePolicies = await step.run("load-active-policies", async () => {
+      return db
+        .select()
+        .from(retentionPolicies)
+        .where(eq(retentionPolicies.autoDeleteEnabled, true));
+    });
+
+    const summaries = [];
+    for (const policy of activePolicies) {
+      const summary = await step.run(
+        `sweep-user-${policy.userId}`,
+        async () => {
+          return runRetentionSweepForPolicy(
+            {
+              store: createDrizzleDeletionStore(),
+              provider: createStreamAssetDeleter(),
+            },
+            policy
+          );
+        }
+      );
+      summaries.push(summary);
+    }
+
+    return {
+      policiesEvaluated: activePolicies.length,
+      summaries,
+    };
+  }
+);

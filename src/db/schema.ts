@@ -7,10 +7,13 @@ import {
   boolean,
   pgEnum,
   real,
+  integer,
+  jsonb,
   index,
   uniqueIndex,
   check,
 } from "drizzle-orm/pg-core";
+import type { DeletionStepStates } from "@/modules/retention/types";
 
 export const user = pgTable("user", {
   id: text("id").primaryKey(),
@@ -110,6 +113,12 @@ export const meetings = pgTable("meetings", {
   summary: text("summary"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  legalHold: boolean("legal_hold").notNull().default(false),
+  legalHoldReason: text("legal_hold_reason"),
+  legalHoldSetAt: timestamp("legal_hold_set_at"),
+  transcriptPurgedAt: timestamp("transcript_purged_at"),
+  recordingPurgedAt: timestamp("recording_purged_at"),
+  redactedAt: timestamp("redacted_at"),
 });
 
 export const decisionItemType = pgEnum("decision_item_type", [
@@ -230,3 +239,202 @@ export const meetingTaskAudit = pgTable("meeting_task_audit", {
   newValue: text("new_value"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
+
+export const retentionDeletionMode = pgEnum("retention_deletion_mode", [
+  "redact_assets",
+  "delete_meeting",
+]);
+
+export const deletionScope = pgEnum("deletion_scope", [
+  "transcript",
+  "recording",
+  "assets",
+  "meeting",
+]);
+
+export const deletionTrigger = pgEnum("deletion_trigger", [
+  "manual",
+  "retention_policy",
+]);
+
+export const deletionRequestStatus = pgEnum("deletion_request_status", [
+  "pending",
+  "in_progress",
+  "completed",
+  "partial_failure",
+  "failed",
+  "cancelled",
+]);
+
+export const meetingExportFormat = pgEnum("meeting_export_format", [
+  "json",
+  "markdown",
+]);
+
+export const meetingExportStatus = pgEnum("meeting_export_status", [
+  "pending",
+  "processing",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+export const retentionPolicies = pgTable(
+  "retention_policies",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    transcriptRetentionDays: integer("transcript_retention_days"),
+    recordingRetentionDays: integer("recording_retention_days"),
+    autoDeleteEnabled: boolean("auto_delete_enabled").notNull().default(false),
+    deletionMode: retentionDeletionMode("deletion_mode")
+      .notNull()
+      .default("redact_assets"),
+    requireExportBeforeDelete: boolean("require_export_before_delete")
+      .notNull()
+      .default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("retention_policies_user_idx").on(table.userId),
+    check(
+      "retention_policies_transcript_days_range",
+      sql`${table.transcriptRetentionDays} IS NULL OR (${table.transcriptRetentionDays} >= 1 AND ${table.transcriptRetentionDays} <= 3650)`
+    ),
+    check(
+      "retention_policies_recording_days_range",
+      sql`${table.recordingRetentionDays} IS NULL OR (${table.recordingRetentionDays} >= 1 AND ${table.recordingRetentionDays} <= 3650)`
+    ),
+  ]
+);
+
+export const meetingExportRequests = pgTable(
+  "meeting_export_requests",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id").notNull(),
+    targetMeetingName: text("target_meeting_name").notNull(),
+    format: meetingExportFormat("format").notNull().default("json"),
+    status: meetingExportStatus("status").notNull().default("pending"),
+    includeTranscript: boolean("include_transcript").notNull().default(true),
+    includeSummary: boolean("include_summary").notNull().default(true),
+    includeDecisions: boolean("include_decisions").notNull().default(true),
+    includeTasks: boolean("include_tasks").notNull().default(true),
+    includeRecordingUrl: boolean("include_recording_url")
+      .notNull()
+      .default(true),
+    errorMessage: text("error_message"),
+    completedAt: timestamp("completed_at"),
+    cancelledAt: timestamp("cancelled_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("meeting_export_requests_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+    index("meeting_export_requests_meeting_status_idx").on(
+      table.targetMeetingId,
+      table.status
+    ),
+  ]
+);
+
+export const meetingDeletionRequests = pgTable(
+  "meeting_deletion_requests",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id").notNull(),
+    targetMeetingName: text("target_meeting_name").notNull(),
+    scope: deletionScope("scope").notNull(),
+    trigger: deletionTrigger("trigger").notNull().default("manual"),
+    status: deletionRequestStatus("status").notNull().default("pending"),
+    idempotencyKey: text("idempotency_key").notNull(),
+    stepStates: jsonb("step_states").$type<DeletionStepStates>().notNull(),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    lastError: text("last_error"),
+    reason: text("reason"),
+    scheduledFor: timestamp("scheduled_for"),
+    cancelledAt: timestamp("cancelled_at"),
+    cancelledBy: text("cancelled_by").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    completedAt: timestamp("completed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("meeting_deletion_requests_idempotency_idx").on(
+      table.idempotencyKey
+    ),
+    index("meeting_deletion_requests_user_status_idx").on(
+      table.userId,
+      table.status,
+      table.createdAt
+    ),
+    index("meeting_deletion_requests_target_meeting_idx").on(
+      table.targetMeetingId
+    ),
+  ]
+);
+
+export const meetingDeletionAudit = pgTable(
+  "meeting_deletion_audit",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    actorId: text("actor_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id"),
+    targetMeetingName: text("target_meeting_name"),
+    deletionRequestId: text("deletion_request_id").references(
+      () => meetingDeletionRequests.id,
+      { onDelete: "set null" }
+    ),
+    exportRequestId: text("export_request_id").references(
+      () => meetingExportRequests.id,
+      { onDelete: "set null" }
+    ),
+    action: text("action").notNull(),
+    status: text("status").notNull(),
+    details: jsonb("details").$type<Record<string, unknown>>(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("meeting_deletion_audit_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+    index("meeting_deletion_audit_request_idx").on(table.deletionRequestId),
+  ]
+);
