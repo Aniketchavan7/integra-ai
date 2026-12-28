@@ -888,13 +888,16 @@ export const meetingsRouter = createTRPCRouter({
       }),
     ]);
 
-    const expirationTime = Math.floor(Date.now() / 1000) + 3600; // 1 Hour
-    const issuedAt = Math.floor(Date.now() / 1000) - 60;
+    const now = Math.floor(Date.now() / 1000);
+    const expirationTime = now + 3600; // 1 Hour
+    // Backdate the token by 60 seconds so a small clock difference between this
+    // server and Stream does not make a new token look issued in the future.
+    const issuedAt = now - 60;
 
     const token = streamVideo.generateUserToken({
       user_id: ctx.auth.user.id,
       exp: expirationTime,
-      validity_in_seconds: issuedAt,
+      iat: issuedAt,
     });
 
     return token;
