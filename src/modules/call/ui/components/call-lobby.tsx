@@ -27,6 +27,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { startAudioLevelMeter } from "@/modules/call/utils/audio-level-meter";
 import { generateAvatarUri } from "@/lib/avatar";
 
 import "@stream-io/video-react-sdk/dist/css/styles.css";
@@ -65,53 +66,10 @@ const AudioLevelMeter = ({
   const [level, setLevel] = useState(0);
 
   useEffect(() => {
-    if (!mediaStream || isMuted || mediaStream.getAudioTracks().length === 0) {
-      setLevel(0);
-      return;
-    }
+    setLevel(0);
+    if (!mediaStream || isMuted) return;
 
-    const AudioContextConstructor =
-      window.AudioContext ||
-      (window as typeof window & { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-
-    if (!AudioContextConstructor) return;
-
-    const audioContext = new AudioContextConstructor();
-    const analyser = audioContext.createAnalyser();
-    analyser.fftSize = 256;
-    const source = audioContext.createMediaStreamSource(mediaStream);
-    source.connect(analyser);
-
-    const samples = new Uint8Array(analyser.fftSize);
-    let animationFrame = 0;
-    let active = true;
-
-    const measureLevel = () => {
-      if (!active) return;
-
-      analyser.getByteTimeDomainData(samples);
-      let sum = 0;
-
-      for (const sample of samples) {
-        const normalized = (sample - 128) / 128;
-        sum += normalized * normalized;
-      }
-
-      const rms = Math.sqrt(sum / samples.length);
-      setLevel(Math.min(100, Math.round(rms * 320)));
-      animationFrame = window.requestAnimationFrame(measureLevel);
-    };
-
-    void audioContext.resume().then(measureLevel).catch(() => setLevel(0));
-
-    return () => {
-      active = false;
-      window.cancelAnimationFrame(animationFrame);
-      source.disconnect();
-      analyser.disconnect();
-      void audioContext.close();
-    };
+    return startAudioLevelMeter(mediaStream, setLevel);
   }, [mediaStream, isMuted]);
 
   return (
@@ -250,7 +208,7 @@ export const CallLobby = ({ onJoin }: Props) => {
                 </SelectContent>
               </Select>
               <AudioLevelMeter
-                mediaStream={mediaStream}
+                mediaStream={hasMicPermission === false ? null : mediaStream}
                 isMuted={isMicrophoneMuted}
               />
             </div>
