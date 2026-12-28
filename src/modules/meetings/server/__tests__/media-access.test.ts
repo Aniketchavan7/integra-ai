@@ -99,13 +99,28 @@ describe("provider URL validation and redaction", () => {
       "https://user:pass@stream-cdn.example.com/rec.mp4",
       "https://localhost/rec.mp4",
       "https://127.0.0.1/rec.mp4",
+      "https://100.64.0.1/rec.mp4",
       "https://169.254.169.254/latest/meta-data",
       "https://10.0.0.1/rec.mp4",
       "https://192.168.1.10/rec.mp4",
+      "https://198.18.0.1/rec.mp4",
       "https://[::1]/rec.mp4",
+      "https://[fc00::1]/rec.mp4",
+      "https://[fd12:3456::1]/rec.mp4",
     ]) {
       assert.strictEqual(validateProviderAssetUrl(badUrl).ok, false);
     }
+
+    // Legitimate domain names beginning with "fc" or "fd" must not be blocked
+    // as IPv6 unique-local addresses.
+    assert.strictEqual(
+      validateProviderAssetUrl("https://fcd.stream-io-cdn.com/rec.mp4").ok,
+      true
+    );
+    assert.strictEqual(
+      validateProviderAssetUrl("https://fdc.example.com/tr.jsonl").ok,
+      true
+    );
   });
 
   it("redacts stored recording and transcript URLs while keeping availability flags", () => {

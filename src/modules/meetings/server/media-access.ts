@@ -155,14 +155,13 @@ function isDisallowedHostname(hostname: string): boolean {
   // Reject IPv6 link-local / unique-local addresses and IPv4-mapped loopback.
   if (
     host.startsWith("fe80:") ||
-    host.startsWith("fc") ||
-    host.startsWith("fd") ||
+    (host.includes(":") && (host.startsWith("fc") || host.startsWith("fd"))) ||
     host.startsWith("::ffff:")
   ) {
     return true;
   }
 
-  // Reject private, loopback, and link-local IPv4 ranges.
+  // Reject private, loopback, CGNAT, benchmark, and link-local IPv4 ranges.
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4Match) {
     const [, aStr, bStr] = ipv4Match;
@@ -172,9 +171,11 @@ function isDisallowedHostname(hostname: string): boolean {
       a === 0 ||
       a === 10 ||
       a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19))
     ) {
       return true;
     }

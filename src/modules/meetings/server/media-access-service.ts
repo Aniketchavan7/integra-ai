@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 
@@ -25,17 +26,21 @@ import {
 } from "./media-access-orchestrator";
 
 export function getMediaSigningSecret(): string {
-  const secret =
-    process.env.MEDIA_ACCESS_SIGNING_SECRET?.trim() ||
-    process.env.BETTER_AUTH_SECRET?.trim();
+  const dedicated = process.env.MEDIA_ACCESS_SIGNING_SECRET?.trim();
+  if (dedicated) {
+    return dedicated;
+  }
 
-  if (!secret) {
+  const fallback = process.env.BETTER_AUTH_SECRET?.trim();
+  if (!fallback) {
     throw new Error(
       "Missing MEDIA_ACCESS_SIGNING_SECRET or BETTER_AUTH_SECRET for media access signing."
     );
   }
 
-  return secret;
+  return createHash("sha256")
+    .update(`integra-media-access-signing-v1:${fallback}`)
+    .digest("hex");
 }
 
 export function extractRequestContext(headers: Headers): MediaAccessRequestContext {

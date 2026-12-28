@@ -29,6 +29,34 @@ function buildSafeFilename(meetingId: string, asset: MediaAssetType): string {
     : `meeting-${safeId}-transcript.jsonl`;
 }
 
+function resolveSafeContentType(
+  rawContentType: string | null,
+  asset: MediaAssetType
+): { contentType: string; forceAttachment: boolean } {
+  const mime = rawContentType?.split(";")[0]?.trim().toLowerCase() ?? "";
+
+  if (asset === "recording") {
+    if (mime.startsWith("video/") || mime === "application/octet-stream") {
+      return { contentType: rawContentType!.trim(), forceAttachment: false };
+    }
+    return { contentType: "video/mp4", forceAttachment: true };
+  }
+
+  if (
+    mime === "application/x-ndjson" ||
+    mime === "application/json" ||
+    mime === "text/plain" ||
+    mime === "text/vtt"
+  ) {
+    return { contentType: rawContentType!.trim(), forceAttachment: false };
+  }
+
+  return {
+    contentType: "application/x-ndjson; charset=utf-8",
+    forceAttachment: true,
+  };
+}
+
 async function fetchUpstreamMedia(
   url: string,
   rangeHeader: string | null,
@@ -43,6 +71,7 @@ async function fetchUpstreamMedia(
     headers,
     signal,
     cache: "no-store",
+    redirect: "error",
   });
 }
 
@@ -75,13 +104,28 @@ export async function GET(
   const downloadParam = req.nextUrl.searchParams.get("download");
   const isDownload = downloadParam === "1" || downloadParam === "true";
 
-  const authResult = await authorizeMediaDownload({
-    meetingId,
-    asset: rawAsset,
-    actorUserId: session?.user?.id ?? null,
-    token,
-    context: extractRequestContext(req.headers),
-  });
+  let authResult: Awaited<ReturnType<typeof authorizeMediaDownload>>;
+  try {
+    authResult = await authorizeMediaDownload({
+      meetingId,
+      asset: rawAsset,
+      actorUserId: session?.user?.id ?? null,
+      token,
+      context: extractRequestContext(req.headers),
+    });
+  } catch (error) {
+    console.error("Media authorization failed", {
+      meetingId,
+      asset: rawAsset,
+      error: redactSignedUrlsInText(
+        error instanceof Error ? error.message : String(error)
+      ),
+    });
+    return NextResponse.json(
+      { error: "Media access service is temporarily unavailable." },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
 
   if (!authResult.ok) {
     return NextResponse.json(
@@ -130,13 +174,11 @@ export async function GET(
     }
 
     const responseHeaders = new Headers(NO_STORE_HEADERS);
-    responseHeaders.set(
-      "Content-Type",
-      upstream.headers.get("content-type") ??
-        (rawAsset === "recording"
-          ? "video/mp4"
-          : "application/x-ndjson; charset=utf-8")
+    const { contentType, forceAttachment } = resolveSafeContentType(
+      upstream.headers.get("content-type"),
+      rawAsset
     );
+    responseHeaders.set("Content-Type", contentType);
 
     for (const headerName of [
       "content-length",
@@ -151,7 +193,7 @@ export async function GET(
 
     responseHeaders.set(
       "Content-Disposition",
-      isDownload
+      isDownload || forceAttachment
         ? `attachment; filename="${buildSafeFilename(meetingId, rawAsset)}"`
         : "inline"
     );

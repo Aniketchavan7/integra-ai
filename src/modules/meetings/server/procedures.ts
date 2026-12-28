@@ -898,42 +898,71 @@ export const meetingsRouter = createTRPCRouter({
       }
 
       const now = new Date();
-      const next = computeUpdatedMediaPolicy(
-        resolveEffectiveMediaPolicy(row.policy),
-        {
-          allowRecording: input.allowRecording,
-          allowTranscript: input.allowTranscript,
-          ttlSeconds: input.ttlSeconds,
-          revoked: input.revoked,
-        },
-        now
-      );
+      const saved = await db.transaction(async (tx) => {
+        const [existingPolicy] = await tx
+          .select()
+          .from(meetingAccessPolicies)
+          .where(eq(meetingAccessPolicies.meetingId, row.id));
 
-      const [saved] = await db
-        .insert(meetingAccessPolicies)
-        .values({
-          meetingId: row.id,
-          userId: ctx.auth.user.id,
-          allowRecording: next.allowRecording,
-          allowTranscript: next.allowTranscript,
-          ttlSeconds: next.ttlSeconds,
-          policyVersion: next.policyVersion,
-          revokedAt: next.revokedAt,
-          createdAt: now,
+        const next = computeUpdatedMediaPolicy(
+          resolveEffectiveMediaPolicy(existingPolicy),
+          {
+            allowRecording: input.allowRecording,
+            allowTranscript: input.allowTranscript,
+            ttlSeconds: input.ttlSeconds,
+            revoked: input.revoked,
+          },
+          now
+        );
+
+        const updateSet: {
+          updatedAt: Date;
+          allowRecording?: boolean;
+          allowTranscript?: boolean;
+          ttlSeconds?: number;
+          revokedAt?: Date | null | ReturnType<typeof sql>;
+        } = {
           updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: meetingAccessPolicies.meetingId,
-          set: {
+        };
+        if (input.allowRecording !== undefined) {
+          updateSet.allowRecording = input.allowRecording;
+        }
+        if (input.allowTranscript !== undefined) {
+          updateSet.allowTranscript = input.allowTranscript;
+        }
+        if (input.ttlSeconds !== undefined) {
+          updateSet.ttlSeconds = next.ttlSeconds;
+        }
+        if (input.revoked === true) {
+          updateSet.revokedAt = sql`COALESCE(${meetingAccessPolicies.revokedAt}, ${now})`;
+        } else if (input.revoked === false) {
+          updateSet.revokedAt = null;
+        }
+
+        const [upserted] = await tx
+          .insert(meetingAccessPolicies)
+          .values({
+            meetingId: row.id,
+            userId: ctx.auth.user.id,
             allowRecording: next.allowRecording,
             allowTranscript: next.allowTranscript,
             ttlSeconds: next.ttlSeconds,
-            policyVersion: next.policyVersion,
+            policyVersion: 1,
             revokedAt: next.revokedAt,
+            createdAt: now,
             updatedAt: now,
-          },
-        })
-        .returning();
+          })
+          .onConflictDoUpdate({
+            target: meetingAccessPolicies.meetingId,
+            set: {
+              ...updateSet,
+              policyVersion: sql`${meetingAccessPolicies.policyVersion} + 1`,
+            },
+          })
+          .returning();
+
+        return upserted;
+      });
 
       return {
         meetingId: row.id,
