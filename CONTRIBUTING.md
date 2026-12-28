@@ -174,10 +174,12 @@ Drizzle ORM and Neon. The canonical Drizzle table definitions are in
 [`src/db/schema.ts`](src/db/schema.ts); the application client is initialized
 in [`src/db/index.ts`](src/db/index.ts).
 
-The six user, authentication, and meeting tables named in this guide are
-`user`, `session`, `account`, `verification`, `agents`, and `meetings`.
-`schema.ts` also defines `webhook_events`, so it is documented below as the
-seventh table.
+The current schema defines 16 tables: `user`, `session`, `account`,
+`verification`, `agents`, `meetings`, `meeting_decision_items`,
+`webhook_events`, `meeting_task_suggestions`, `meeting_tasks`,
+`meeting_task_audit`, `meeting_access_policies`,
+`meeting_media_access_logs`, `meeting_risks`, `risk_alert_preferences`, and
+`meeting_risk_alerts`.
 
 ### Tables and columns
 
@@ -261,8 +263,9 @@ constructs an insert; they are not PostgreSQL column defaults. Defaults marked
 | `name` (`name`) | `text` | NOT NULL | |
 | `agenda` (`agenda`) | `text` | NULL | |
 | `userId` (`user_id`) | `text` | NOT NULL | Foreign key to `user.id`; cascade on delete |
-| `agentId` (`agent_id`) | `text` | NOT NULL | Foreign key to `agents.id`; cascade on delete |
+| `agentId` (`agent_id`) | `text` | NULL | Foreign key to `agents.id`; set null on delete |
 | `status` (`status`) | `meeting_status` enum | NOT NULL; `"upcoming"` (database) | |
+| `scheduledAt` (`scheduled_at`) | `timestamp with time zone` | NULL | |
 | `startedAt` (`started_at`) | `timestamp` | NULL | |
 | `endedAt` (`ended_at`) | `timestamp` | NULL | |
 | `transcriptUrl` (`transcript_url`) | `text` | NULL | |
@@ -278,26 +281,234 @@ constructs an insert; they are not PostgreSQL column defaults. Defaults marked
 | `eventId` (`event_id`) | `text` | NOT NULL | Primary key |
 | `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
 
-The schema declares primary keys, the unique constraints on `user.email` and
-`session.token`, and the foreign keys listed above. It declares no additional
-indexes or compound unique constraints. It also declares foreign keys directly
-but no Drizzle `relations()` helpers in `schema.ts`.
+#### `meeting_decision_items`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `meetingId` (`meeting_id`) | `text` | NOT NULL | Foreign key to `meetings.id`; cascade on delete |
+| `userId` (`user_id`) | `text` | NOT NULL | Foreign key to `user.id`; cascade on delete |
+| `type` (`type`) | `decision_item_type` enum | NOT NULL | |
+| `text` (`text`) | `text` | NOT NULL | |
+| `status` (`status`) | `decision_item_status` enum | NOT NULL; `"suggested"` (database) | |
+| `ownerName` (`owner_name`) | `text` | NULL | |
+| `ownerUserId` (`owner_user_id`) | `text` | NULL | Foreign key to `user.id`; set null on delete |
+| `sourceEvidence` (`source_evidence`) | `text` | NULL | |
+| `confidence` (`confidence`) | `real` | NULL | `meeting_decision_items_confidence_range`: NULL or between 0 and 1 inclusive |
+| `dedupKey` (`dedup_key`) | `text` | NOT NULL | |
+| `resolvedAt` (`resolved_at`) | `timestamp` | NULL | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+| `updatedAt` (`updated_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+Indexes: unique `meeting_decision_items_meeting_dedup_idx` on
+(`meeting_id`, `dedup_key`); `meeting_decision_items_user_status_idx` on
+(`user_id`, `status`); and `meeting_decision_items_meeting_idx` on
+(`meeting_id`).
+
+#### `meeting_task_suggestions`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `meetingId` (`meeting_id`) | `text` | NOT NULL | Foreign key to `meetings.id`; cascade on delete |
+| `ownerId` (`owner_id`) | `text` | NOT NULL | Foreign key to `user.id`; cascade on delete |
+| `sourceKey` (`source_key`) | `text` | NOT NULL | |
+| `summaryHash` (`summary_hash`) | `text` | NOT NULL | |
+| `title` (`title`) | `text` | NOT NULL | |
+| `description` (`description`) | `text` | NULL | |
+| `priority` (`priority`) | `meeting_task_priority` enum | NOT NULL; `"medium"` (database) | |
+| `status` (`status`) | `meeting_suggestion_status` enum | NOT NULL; `"pending"` (database) | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+| `updatedAt` (`updated_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+No additional index or unique constraint is declared.
+
+#### `meeting_tasks`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `meetingId` (`meeting_id`) | `text` | NOT NULL | Foreign key to `meetings.id`; cascade on delete |
+| `ownerId` (`owner_id`) | `text` | NOT NULL | Foreign key to `user.id`; cascade on delete |
+| `assigneeId` (`assignee_id`) | `text` | NULL | Foreign key to `user.id`; set null on delete |
+| `suggestionId` (`suggestion_id`) | `text` | NULL | Foreign key to `meeting_task_suggestions.id`; set null on delete |
+| `title` (`title`) | `text` | NOT NULL | |
+| `description` (`description`) | `text` | NULL | |
+| `status` (`status`) | `meeting_task_status` enum | NOT NULL; `"open"` (database) | |
+| `priority` (`priority`) | `meeting_task_priority` enum | NOT NULL; `"medium"` (database) | |
+| `dueAt` (`due_at`) | `timestamp` | NULL | |
+| `completedAt` (`completed_at`) | `timestamp` | NULL | |
+| `changedBy` (`changed_by`) | `text` | NOT NULL | Foreign key to `user.id`; no explicit delete action |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+| `updatedAt` (`updated_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+No additional index or unique constraint is declared.
+
+#### `meeting_task_audit`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `taskId` (`task_id`) | `text` | NOT NULL | Foreign key to `meeting_tasks.id`; cascade on delete |
+| `changedBy` (`changed_by`) | `text` | NOT NULL | Foreign key to `user.id`; no explicit delete action |
+| `field` (`field`) | `text` | NOT NULL | |
+| `oldValue` (`old_value`) | `text` | NULL | |
+| `newValue` (`new_value`) | `text` | NULL | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+No additional index or unique constraint is declared.
+
+#### `meeting_access_policies`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `meetingId` (`meeting_id`) | `text` | NOT NULL | Foreign key to `meetings.id`; cascade on delete |
+| `userId` (`user_id`) | `text` | NOT NULL | Foreign key to `user.id`; cascade on delete |
+| `allowRecording` (`allow_recording`) | `boolean` | NOT NULL; `true` (database) | |
+| `allowTranscript` (`allow_transcript`) | `boolean` | NOT NULL; `true` (database) | |
+| `ttlSeconds` (`ttl_seconds`) | `integer` | NOT NULL; `300` (database) | `meeting_access_policies_ttl_range`: between 60 and 3600 inclusive |
+| `policyVersion` (`policy_version`) | `integer` | NOT NULL; `1` (database) | `meeting_access_policies_version_positive`: at least 1 |
+| `revokedAt` (`revoked_at`) | `timestamp` | NULL | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+| `updatedAt` (`updated_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+Indexes: unique `meeting_access_policies_meeting_idx` on (`meeting_id`), and
+`meeting_access_policies_user_idx` on (`user_id`).
+
+#### `meeting_media_access_logs`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `meetingId` (`meeting_id`) | `text` | NULL | Foreign key to `meetings.id`; set null on delete |
+| `targetMeetingId` (`target_meeting_id`) | `text` | NOT NULL | |
+| `actorUserId` (`actor_user_id`) | `text` | NULL | Foreign key to `user.id`; set null on delete |
+| `assetType` (`asset_type`) | `meeting_media_asset_type` enum | NOT NULL | |
+| `action` (`action`) | `meeting_media_access_action` enum | NOT NULL | |
+| `outcome` (`outcome`) | `meeting_media_access_outcome` enum | NOT NULL | |
+| `denialReason` (`denial_reason`) | `text` | NULL | |
+| `policyVersion` (`policy_version`) | `integer` | NULL | |
+| `tokenId` (`token_id`) | `text` | NULL | |
+| `ipAddress` (`ip_address`) | `text` | NULL | |
+| `userAgent` (`user_agent`) | `text` | NULL | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+Indexes: `meeting_media_access_logs_target_meeting_created_idx` on
+(`target_meeting_id`, `created_at`), and
+`meeting_media_access_logs_actor_created_idx` on (`actor_user_id`,
+`created_at`).
+
+#### `meeting_risks`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `meetingId` (`meeting_id`) | `text` | NOT NULL | Foreign key to `meetings.id`; cascade on delete |
+| `userId` (`user_id`) | `text` | NOT NULL | Foreign key to `user.id`; cascade on delete |
+| `category` (`category`) | `risk_category` enum | NOT NULL | |
+| `severity` (`severity`) | `risk_severity` enum | NOT NULL; `"medium"` (database) | |
+| `status` (`status`) | `risk_status` enum | NOT NULL; `"open"` (database) | |
+| `title` (`title`) | `text` | NOT NULL | |
+| `description` (`description`) | `text` | NULL | |
+| `ownerName` (`owner_name`) | `text` | NULL | |
+| `ownerUserId` (`owner_user_id`) | `text` | NULL | Foreign key to `user.id`; set null on delete |
+| `sourceEvidence` (`source_evidence`) | `text` | NOT NULL | |
+| `sourceTimestampMs` (`source_timestamp_ms`) | `bigint` (number mode) | NULL | `meeting_risks_timestamp_non_negative`: NULL or non-negative |
+| `confidence` (`confidence`) | `real` | NOT NULL | `meeting_risks_confidence_range`: between 0 and 1 inclusive |
+| `dedupKey` (`dedup_key`) | `text` | NOT NULL | |
+| `resolvedAt` (`resolved_at`) | `timestamp` | NULL | |
+| `dismissedAt` (`dismissed_at`) | `timestamp` | NULL | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+| `updatedAt` (`updated_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+Indexes: unique `meeting_risks_meeting_dedup_idx` on (`meeting_id`,
+`dedup_key`); `meeting_risks_user_status_idx` on (`user_id`, `status`); and
+`meeting_risks_meeting_idx` on (`meeting_id`).
+
+#### `risk_alert_preferences`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `userId` (`user_id`) | `text` | NOT NULL | Unique; foreign key to `user.id`; cascade on delete |
+| `enabled` (`enabled`) | `boolean` | NOT NULL; `true` (database) | |
+| `inAppEnabled` (`in_app_enabled`) | `boolean` | NOT NULL; `true` (database) | |
+| `minSeverity` (`min_severity`) | `risk_severity` enum | NOT NULL; `"high"` (database) | |
+| `minConfidence` (`min_confidence`) | `real` | NOT NULL; `0.6` (database) | `risk_alert_preferences_confidence_range`: between 0 and 1 inclusive |
+| `categories` (`categories`) | `jsonb` (risk category array) | NOT NULL; `["blocker", "delivery_risk", "owner_gap", "repeated_concern"]` (database) | |
+| `digestOnly` (`digest_only`) | `boolean` | NOT NULL; `false` (database) | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+| `updatedAt` (`updated_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+`user_id` uniqueness supplies a unique index. No other index is declared.
+
+#### `meeting_risk_alerts`
+
+| Drizzle property (column) | Type | Nullability and default | Constraint |
+|---|---|---|---|
+| `id` (`id`) | `text` | NOT NULL; `nanoid()` (Drizzle runtime) | Primary key |
+| `meetingId` (`meeting_id`) | `text` | NOT NULL | Foreign key to `meetings.id`; cascade on delete |
+| `userId` (`user_id`) | `text` | NOT NULL | Foreign key to `user.id`; cascade on delete |
+| `highestSeverity` (`highest_severity`) | `risk_severity` enum | NOT NULL | |
+| `riskCount` (`risk_count`) | `integer` | NOT NULL | |
+| `summary` (`summary`) | `text` | NOT NULL | |
+| `riskIds` (`risk_ids`) | `jsonb` (text array) | NOT NULL; `[]` (database) | |
+| `acknowledgedAt` (`acknowledged_at`) | `timestamp` | NULL | |
+| `dedupKey` (`dedup_key`) | `text` | NOT NULL | |
+| `createdAt` (`created_at`) | `timestamp` | NOT NULL; current time (database) | |
+| `updatedAt` (`updated_at`) | `timestamp` | NOT NULL; current time (database) | |
+
+Indexes: unique `meeting_risk_alerts_meeting_dedup_idx` on (`meeting_id`,
+`dedup_key`), and `meeting_risk_alerts_user_ack_idx` on (`user_id`,
+`acknowledged_at`).
+
+Primary keys are listed in each table. In addition, `user.email`,
+`session.token`, and `risk_alert_preferences.user_id` are unique. The named
+indexes and checks listed above are the other schema-declared indexes and
+constraints; no other secondary indexes or unique constraints are declared.
+Foreign keys are declared directly in `schema.ts`; there are no Drizzle
+`relations()` helpers in that file. `timestamp` means PostgreSQL timestamp
+without time zone except `meetings.scheduled_at`, which is timestamp with time
+zone.
 
 ### Entity relationships and deletion behavior
 
-Every child foreign key shown below is non-nullable, so each child row refers
-to exactly one parent. A parent may have zero or more child rows. The diagram
-shows the schema's foreign-key relationships; `verification` and
-`webhook_events` are standalone tables.
+Required foreign keys mean each child row refers to exactly one parent;
+nullable foreign keys allow a child row to have no referenced parent. A parent
+may have zero or more children except where a unique child foreign key limits
+it to at most one. The diagram shows all tables and foreign-key relationships;
+`verification` and `webhook_events` have no declared foreign keys.
 
-<!-- mermaid-checked: every attribute is `<type> <name> [<key>] ["<description>"]` with at most one of PK/FK/UK, no \n in descriptions, no {} in descriptions, every relationship label is double-quoted -->
 ```mermaid
 erDiagram
     user ||--o{ session : "owns"
     user ||--o{ account : "owns"
     user ||--o{ agents : "owns"
     user ||--o{ meetings : "owns"
-    agents ||--o{ meetings : "assigned to"
+    agents o|--o{ meetings : "assigned to"
+    meetings ||--o{ meeting_decision_items : "contains"
+    user ||--o{ meeting_decision_items : "owns"
+    user o|--o{ meeting_decision_items : "may own"
+    meetings ||--o{ meeting_task_suggestions : "suggests"
+    user ||--o{ meeting_task_suggestions : "owns"
+    meetings ||--o{ meeting_tasks : "tracks"
+    user ||--o{ meeting_tasks : "owns"
+    user o|--o{ meeting_tasks : "may be assigned"
+    meeting_task_suggestions o|--o{ meeting_tasks : "may create"
+    user ||--o{ meeting_tasks : "changes"
+    meeting_tasks ||--o{ meeting_task_audit : "has history"
+    user ||--o{ meeting_task_audit : "changes"
+    meetings ||--o{ meeting_access_policies : "has policy"
+    user ||--o{ meeting_access_policies : "owns"
+    meetings o|--o{ meeting_media_access_logs : "may reference"
+    user o|--o{ meeting_media_access_logs : "may act"
+    meetings ||--o{ meeting_risks : "has risks"
+    user ||--o{ meeting_risks : "owns"
+    user o|--o{ meeting_risks : "may be risk owner"
+    user ||--o| risk_alert_preferences : "has preferences"
+    meetings ||--o{ meeting_risk_alerts : "has alerts"
+    user ||--o{ meeting_risk_alerts : "owns"
     user {
         string id PK
         string name
@@ -356,6 +567,7 @@ erDiagram
         string user_id FK
         string agent_id FK
         meeting_status status
+        timestamptz scheduled_at
         timestamp started_at
         timestamp ended_at
         string transcript_url
@@ -368,13 +580,152 @@ erDiagram
         string event_id PK
         timestamp created_at
     }
+    meeting_decision_items {
+        string id PK
+        string meeting_id FK
+        string user_id FK
+        decision_item_type type
+        string text
+        decision_item_status status
+        string owner_name
+        string owner_user_id FK
+        string source_evidence
+        real confidence
+        string dedup_key
+        timestamp resolved_at
+        timestamp created_at
+        timestamp updated_at
+    }
+    meeting_task_suggestions {
+        string id PK
+        string meeting_id FK
+        string owner_id FK
+        string source_key
+        string summary_hash
+        string title
+        string description
+        meeting_task_priority priority
+        meeting_suggestion_status status
+        timestamp created_at
+        timestamp updated_at
+    }
+    meeting_tasks {
+        string id PK
+        string meeting_id FK
+        string owner_id FK
+        string assignee_id FK
+        string suggestion_id FK
+        string title
+        string description
+        meeting_task_status status
+        meeting_task_priority priority
+        timestamp due_at
+        timestamp completed_at
+        string changed_by FK
+        timestamp created_at
+        timestamp updated_at
+    }
+    meeting_task_audit {
+        string id PK
+        string task_id FK
+        string changed_by FK
+        string field
+        string old_value
+        string new_value
+        timestamp created_at
+    }
+    meeting_access_policies {
+        string id PK
+        string meeting_id FK
+        string user_id FK
+        boolean allow_recording
+        boolean allow_transcript
+        integer ttl_seconds
+        integer policy_version
+        timestamp revoked_at
+        timestamp created_at
+        timestamp updated_at
+    }
+    meeting_media_access_logs {
+        string id PK
+        string meeting_id FK
+        string target_meeting_id
+        string actor_user_id FK
+        meeting_media_asset_type asset_type
+        meeting_media_access_action action
+        meeting_media_access_outcome outcome
+        string denial_reason
+        integer policy_version
+        string token_id
+        string ip_address
+        string user_agent
+        timestamp created_at
+    }
+    meeting_risks {
+        string id PK
+        string meeting_id FK
+        string user_id FK
+        risk_category category
+        risk_severity severity
+        risk_status status
+        string title
+        string description
+        string owner_name
+        string owner_user_id FK
+        string source_evidence
+        bigint source_timestamp_ms
+        real confidence
+        string dedup_key
+        timestamp resolved_at
+        timestamp dismissed_at
+        timestamp created_at
+        timestamp updated_at
+    }
+    risk_alert_preferences {
+        string id PK
+        string user_id FK
+        boolean enabled
+        boolean in_app_enabled
+        risk_severity min_severity
+        real min_confidence
+        json categories
+        boolean digest_only
+        timestamp created_at
+        timestamp updated_at
+    }
+    meeting_risk_alerts {
+        string id PK
+        string meeting_id FK
+        string user_id FK
+        risk_severity highest_severity
+        integer risk_count
+        string summary
+        json risk_ids
+        timestamp acknowledged_at
+        string dedup_key
+        timestamp created_at
+        timestamp updated_at
+    }
 ```
 
-The `agents.userId` foreign key cascades when its user is deleted. The
-`meetings.agentId` foreign key cascades when its agent is deleted. Other
-declared cascades are `session.userId`, `account.userId`, and
-`meetings.userId`, each cascading when its user is deleted. No cascade is
-declared for `verification` or `webhook_events`.
+Foreign-key deletion behavior is as follows:
+
+- `ON DELETE CASCADE`: `session.user_id`, `account.user_id`, `agents.user_id`,
+  `meetings.user_id`, `meeting_decision_items.meeting_id`,
+  `meeting_decision_items.user_id`, `meeting_task_suggestions.meeting_id`,
+  `meeting_task_suggestions.owner_id`, `meeting_tasks.meeting_id`,
+  `meeting_tasks.owner_id`, `meeting_task_audit.task_id`,
+  `meeting_access_policies.meeting_id`, `meeting_access_policies.user_id`,
+  `meeting_risks.meeting_id`, `meeting_risks.user_id`,
+  `risk_alert_preferences.user_id`, `meeting_risk_alerts.meeting_id`, and
+  `meeting_risk_alerts.user_id`.
+- `ON DELETE SET NULL`: `meetings.agent_id`,
+  `meeting_decision_items.owner_user_id`, `meeting_tasks.assignee_id`,
+  `meeting_tasks.suggestion_id`, `meeting_media_access_logs.meeting_id`,
+  `meeting_media_access_logs.actor_user_id`, and
+  `meeting_risks.owner_user_id`.
+- No explicit delete action: `meeting_tasks.changed_by` and
+  `meeting_task_audit.changed_by`; PostgreSQL's default `NO ACTION` applies.
 
 `meetings.status` uses the PostgreSQL enum `meeting_status`, declared in
 `schema.ts` as `meetingStatus`. Its exact values are:
@@ -384,6 +735,22 @@ declared for `verification` or `webhook_events`.
 - `completed`
 - `processing`
 - `cancelled`
+
+Other schema enums and values:
+
+- `decision_item_type`: `decision`, `question`.
+- `decision_item_status`: `suggested`, `open`, `resolved`.
+- `meeting_task_status`: `draft`, `open`, `in_progress`, `blocked`,
+  `completed`.
+- `meeting_task_priority`: `low`, `medium`, `high`.
+- `meeting_suggestion_status`: `pending`, `accepted`, `rejected`.
+- `meeting_media_asset_type`: `recording`, `transcript`.
+- `meeting_media_access_action`: `issue_url`, `download`, `transcript_view`.
+- `meeting_media_access_outcome`: `allowed`, `denied`.
+- `risk_category`: `blocker`, `delivery_risk`, `owner_gap`,
+  `repeated_concern`.
+- `risk_severity`: `low`, `medium`, `high`, `critical`.
+- `risk_status`: `open`, `resolved`, `dismissed`.
 
 ### Drizzle configuration and workflow
 
