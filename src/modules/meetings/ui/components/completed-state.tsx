@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Markdown from "react-markdown";
 import { toast } from "sonner";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpenTextIcon,
   FileTextIcon,
@@ -15,11 +15,13 @@ import {
   CopyIcon,
   ListChecksIcon,
   ShieldCheckIcon,
+  ShieldAlertIcon,
   DownloadIcon,
   RefreshCwIcon,
 } from "lucide-react";
 
 import { useTRPC } from "@/trpc/client";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { GeneratedAvatar } from "@/components/generated-avatar";
@@ -36,21 +38,69 @@ import {
   MediaAccessPanel,
   triggerSignedDownload,
 } from "./media-access-panel";
+import { RiskPanel } from "./risk-panel";
 
 interface Props {
   data: MeetingGetOne;
 }
 
+const VALID_TABS = new Set([
+  "summary",
+  "transcript",
+  "recording",
+  "chat",
+  "decisions",
+  "risks",
+  "access",
+]);
+
 export const CompletedState = ({ data }: Props) => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
-
   const [activeTab, setActiveTab] = useState("summary");
   const [currentTimeMs, setCurrentTimeMs] = useState<number | null>(null);
   const [signedRecordingUrl, setSignedRecordingUrl] = useState<string | null>(
     null
   );
   const [recordingError, setRecordingError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const requestedTab = new URLSearchParams(window.location.search).get("tab");
+    if (requestedTab && VALID_TABS.has(requestedTab)) {
+      if (requestedTab === "chat" && !data.agent) return;
+      setActiveTab(requestedTab);
+    }
+  }, [data.agent]);
+
+  const openRisksQuery = useQuery(
+    trpc.meetings.getRisks.queryOptions({
+      meetingId: data.id,
+      status: "open",
+    })
+  );
+  const alertsQuery = useQuery(
+    trpc.meetings.getRiskAlerts.queryOptions({
+      meetingId: data.id,
+    })
+  );
+  const acknowledgeAlert = useMutation(
+    trpc.meetings.acknowledgeRiskAlert.mutationOptions({
+      onSuccess: async () => {
+        await Promise.all([
+          queryClient.invalidateQueries(
+            trpc.meetings.getRiskAlerts.queryOptions({ meetingId: data.id })
+          ),
+          queryClient.invalidateQueries(
+            trpc.meetings.getRiskAlerts.queryOptions({})
+          ),
+        ]);
+      },
+      onError: (error) => toast.error(error.message),
+    })
+  );
+
+  const openRiskCount = openRisksQuery.data?.length ?? 0;
+  const activeAlert = alertsQuery.data?.[0];
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
@@ -258,6 +308,39 @@ export const CompletedState = ({ data }: Props) => {
 
   return (
     <div className="flex flex-col gap-y-4">
+      {activeAlert && (
+        <Alert className="bg-amber-50/70 border-amber-300">
+          <ShieldAlertIcon className="size-4 text-amber-700" aria-hidden="true" />
+          <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
+            <span>Post-meeting risk alert</span>
+            <Badge variant="destructive" className="text-[10px] uppercase">
+              {activeAlert.highestSeverity}
+            </Badge>
+          </AlertTitle>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span>{activeAlert.summary}</span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setActiveTab("risks")}
+              >
+                Review risks
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={acknowledgeAlert.isPending}
+                onClick={() => acknowledgeAlert.mutate({ id: activeAlert.id })}
+              >
+                Dismiss alert
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <div className="bg-white rounded-lg border px-3">
           <ScrollArea>
@@ -304,6 +387,19 @@ export const CompletedState = ({ data }: Props) => {
               </TabsTrigger>
 
               <TabsTrigger
+                value="risks"
+                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
+              >
+                <ShieldAlertIcon />
+                Risks
+                {openRiskCount > 0 && (
+                  <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
+                    {openRiskCount}
+                  </Badge>
+                )}
+              </TabsTrigger>
+
+              <TabsTrigger
                 value="access"
                 className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
               >
@@ -322,6 +418,13 @@ export const CompletedState = ({ data }: Props) => {
 
         <TabsContent value="decisions">
           <DecisionRegister meetingId={data.id} />
+        </TabsContent>
+
+        <TabsContent value="risks">
+          <RiskPanel
+            meetingId={data.id}
+            onTimestampClick={handleTimestampClick}
+          />
         </TabsContent>
 
         <TabsContent value="access">
