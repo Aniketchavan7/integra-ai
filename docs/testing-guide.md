@@ -4,6 +4,9 @@ This guide describes the test tools and tests currently present in Integra.AI,
 then gives contributors a practical way to choose a test tier for meeting
 flows. Test and CI claims below are based on the repository's current files:
 `package.json`, the `src/**/__tests__` files, and `.github/workflows/ci.yml`.
+The unit-test inventory below contains 17 TypeScript test files under `src/**/__tests__`;
+the repository also has a separate JavaScript issue-automation test at
+`.github/scripts/issue-claims.test.js`.
 
 ## 1. Test tiers
 
@@ -56,6 +59,19 @@ Current TypeScript test files and their scope:
 | `src/modules/meetings/server/__tests__/webhook-events.test.ts` | Webhook event IDs, duplicate delivery, concurrent claims, and retryable effects |
 | `src/modules/meetings/utils/__tests__/build-meeting-agent-instructions.test.ts` | Formatting of agent instructions, meeting name, and agenda |
 | `src/modules/meetings/utils/__tests__/copy-meeting-link.test.ts` | Meeting URL generation and clipboard/toast behavior using fakes |
+| `src/modules/call/utils/__tests__/live-captions.test.ts` | Live-caption formatting and caption-state behavior |
+| `src/modules/meetings/__tests__/date-range.test.ts` | Meeting date-range parsing and filtering behavior |
+| `src/modules/meetings/server/__tests__/decision-items.test.ts` | Meeting decision-item extraction and normalization |
+| `src/modules/meetings/server/__tests__/fetch-transcript.test.ts` | Transcript fetching, parsing, and failure behavior |
+| `src/modules/meetings/server/__tests__/task-logic.test.ts` | Task-model decision and task-state logic |
+| `src/modules/meetings/utils/__tests__/generate-ics.test.ts` | ICS calendar export generation and escaping |
+| `src/modules/meetings/utils/__tests__/meeting-schedule.test.ts` | Meeting schedule and recurrence/date behavior |
+
+The 17-file unit-test inventory is:
+the 10 existing TypeScript test files listed above plus the 7 test files listed
+here. The separate `.github/scripts/issue-claims.test.js` file is issue-automation
+coverage and is run by CI's JavaScript test command, not by the TypeScript
+unit-test list.
 
 `tsx` strips TypeScript types but does not type-check. `npm run build` invokes
 the Next.js build, which also performs type checking.
@@ -79,12 +95,26 @@ npx tsx --test \
   src/modules/agents/__tests__/agent-meeting-history.test.ts \
   src/modules/call/server/__tests__/participant-left.test.ts \
   src/modules/call/utils/__tests__/call-duration.test.ts \
+  src/modules/call/utils/__tests__/live-captions.test.ts \
+  src/modules/meetings/__tests__/date-range.test.ts \
   src/modules/meetings/__tests__/schemas.test.ts \
   src/modules/meetings/hooks/__tests__/filters-pagination.test.ts \
+  src/modules/meetings/server/__tests__/decision-items.test.ts \
+  src/modules/meetings/server/__tests__/fetch-transcript.test.ts \
   src/modules/meetings/server/__tests__/stream-user.test.ts \
+  src/modules/meetings/server/__tests__/task-logic.test.ts \
   src/modules/meetings/server/__tests__/webhook-events.test.ts \
   src/modules/meetings/utils/__tests__/build-meeting-agent-instructions.test.ts \
-  src/modules/meetings/utils/__tests__/copy-meeting-link.test.ts
+  src/modules/meetings/utils/__tests__/copy-meeting-link.test.ts \
+  src/modules/meetings/utils/__tests__/generate-ics.test.ts \
+  src/modules/meetings/utils/__tests__/meeting-schedule.test.ts
+```
+
+CI's dedicated task-model regression step runs only the task-logic file with
+Node and `tsx`:
+
+```bash
+node --import tsx --test src/modules/meetings/server/__tests__/task-logic.test.ts
 ```
 
 Run one focused test file:
@@ -224,6 +254,7 @@ build an integration test.
 | CI job/step | Command | Scope and status |
 |---|---|---|
 | Lint job: issue automation tests | `node --test .github/scripts/*.test.js` | Runs the JavaScript tests for repository issue automation; it does not run the TypeScript tests under `src/`. |
+| Lint job: Task model regression tests | `node --import tsx --test src/modules/meetings/server/__tests__/task-logic.test.ts` | Runs only the task-logic unit test in the lint job. It is separate from issue-automation tests and does not run the other TypeScript test files. |
 | Lint job: lint | `npm run lint` | Runs the package's lint script and is blocking. |
 | Build job: build | `npm run build` | Runs `next build` with placeholder environment variables. The step has `continue-on-error: true`, so a build failure is currently reported as a warning and does not block the workflow. |
 
