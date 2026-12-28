@@ -3,7 +3,7 @@
 import { toast } from "sonner";
 import { useEffect, useMemo, useState } from "react";
 import { format } from "date-fns";
-import { VideoIcon, AudioLinesIcon, ClockFadingIcon } from "lucide-react";
+import { CalendarPlusIcon, VideoIcon, AudioLinesIcon, ClockFadingIcon } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ColumnDef } from "@tanstack/react-table";
@@ -15,6 +15,7 @@ import {
 
 import { useTRPC } from "@/trpc/client";
 
+import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ErrorState } from "@/components/error-state";
 import { useConfirm } from "@/hooks/use-confirm";
@@ -23,6 +24,7 @@ import { GeneratedAvatar } from "@/components/generated-avatar";
 import { DataTable } from "@/components/data-table";
 import { DataPagination } from "@/components/data-pagination";
 import { EmptyState } from "@/components/empty-state";
+import { NewMeetingDialog } from "@/modules/meetings/ui/components/new-meeting-dialog";
 import { MeetingScheduleDisplay } from "@/modules/meetings/ui/components/meeting-schedule-display";
 import { Input } from "@/components/ui/input";
 import { formatDuration, formatMeetingDuration } from "@/lib/utils";
@@ -52,6 +54,7 @@ export const AgentIdView = ({ agentId }: Props) => {
   const queryClient = useQueryClient();
 
   const [updateAgentDialogOpen, setUpdateAgentDialogOpen] = useState(false);
+  const [newMeetingOpen, setNewMeetingOpen] = useState(false);
   const [meetingPage, setMeetingPage] = useState(1);
   const [meetingSearchInput, setMeetingSearchInput] = useState("");
   const [meetingSearch, setMeetingSearch] = useState("");
@@ -160,11 +163,17 @@ export const AgentIdView = ({ agentId }: Props) => {
     await removeAgent.mutateAsync({ id: agentId });
   };
 
+  const meetingCount = `${data.totalMeetings} ${data.totalMeetings === 1 ? "meeting" : "meetings"}`;
   const voice = data.voice || "alloy";
 
   return (
     <>
       <RemoveConfirmation />
+      <NewMeetingDialog
+        open={newMeetingOpen}
+        onOpenChange={setNewMeetingOpen}
+        defaultAgent={{ id: agentId, name: data.name }}
+      />
       <UpdateAgentDialog
         open={updateAgentDialogOpen}
         onOpenChange={setUpdateAgentDialogOpen}
@@ -179,18 +188,29 @@ export const AgentIdView = ({ agentId }: Props) => {
         />
         <div className="bg-white rounded-lg border">
           <div className="px-4 py-5 gap-y-5 flex flex-col col-span-5">
-            <div className="flex items-center gap-x-3">
-              <GeneratedAvatar
-                variant="botttsNeutral"
-                seed={data.name}
-                className="size-10"
-              />
-              <h2 className="text-2xl font-medium">{data.name}</h2>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 items-center gap-x-3">
+                <GeneratedAvatar
+                  variant="botttsNeutral"
+                  seed={data.name}
+                  className="size-10 shrink-0"
+                />
+                <h2 className="break-words min-w-0 text-2xl font-medium">{data.name}</h2>
+              </div>
+              <Button type="button" onClick={() => setNewMeetingOpen(true)}>
+                <CalendarPlusIcon aria-hidden="true" />
+                Schedule Meeting
+              </Button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline" className="flex items-center gap-x-2 [&>svg]:size-4">
-                <VideoIcon className="text-blue-700" />
-                {data.totalMeetings} {data.totalMeetings === 1 ? "meeting" : "meetings"}
+              <Badge asChild variant="outline" className="gap-x-2 [&>svg]:size-4">
+                <Link
+                  href={{ pathname: "/meetings", query: { agentId } }}
+                  aria-label={`View ${meetingCount} for ${data.name}`}
+                >
+                  <VideoIcon className="text-blue-700" aria-hidden="true" />
+                  {meetingCount}
+                </Link>
               </Badge>
               <Badge variant="secondary" className="flex items-center gap-2">
                 <AudioLinesIcon className="size-4" />

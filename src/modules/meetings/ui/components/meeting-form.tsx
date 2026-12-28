@@ -37,18 +37,21 @@ import {
   parseScheduledAt,
 } from "../../utils/meeting-schedule";
 
+import type { AgentGetOne } from "@/modules/agents/types";
 import { NewAgentDialog } from "@/modules/agents/ui/components/new-agent-dialog";
 
 interface MeetingFormProps {
   onSuccess?: (id?: string) => void;
   onCancel?: () => void;
   initialValues?: MeetingGetOne;
+  defaultAgent?: Pick<AgentGetOne, "id" | "name">;
 }
 
 export const MeetingForm = ({
   onSuccess,
   onCancel,
   initialValues,
+  defaultAgent,
 }: MeetingFormProps) => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
@@ -64,12 +67,20 @@ export const MeetingForm = ({
     })
   );
 
+  // The current agent may be outside the first page of results.
+  const items = agents.data?.items ?? [];
+  const agentOptions =
+    defaultAgent && !agentSearch && !items.some(({ id }) => id === defaultAgent.id)
+      ? [defaultAgent, ...items]
+      : items;
+
   const createMeeting = useMutation(
     trpc.meetings.create.mutationOptions({
       onSuccess: async (data) => {
         toast.success("Meeting created!");
         await Promise.all([
-          queryClient.invalidateQueries(trpc.meetings.getMany.queryOptions({})),
+          queryClient.invalidateQueries(trpc.meetings.getMany.pathFilter()),
+          queryClient.invalidateQueries(trpc.agents.getOne.pathFilter()),
           queryClient.invalidateQueries(trpc.dashboard.getOverview.queryOptions()),
         ]);
 
@@ -120,7 +131,7 @@ export const MeetingForm = ({
     resolver: zodResolver(meetingsInsertSchema),
     defaultValues: {
       name: initialValues?.name ?? "",
-      agentId: initialValues?.agentId ?? "",
+      agentId: initialValues?.agentId ?? defaultAgent?.id ?? "",
       agenda: initialValues?.agenda ?? "",
       scheduledAt: initialValues?.scheduledAt?.toISOString() ?? null,
     },
@@ -166,7 +177,7 @@ export const MeetingForm = ({
                 <FormLabel>Agent</FormLabel>
                 <FormControl>
                   <CommandSelect
-                    options={(agents.data?.items ?? []).map((agent) => ({
+                    options={agentOptions.map((agent) => ({
                       id: agent.id,
                       value: agent.id,
                       children: (
