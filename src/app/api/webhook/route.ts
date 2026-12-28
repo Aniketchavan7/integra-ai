@@ -14,6 +14,7 @@ import {
 
 import { db } from "@/db";
 import { agents, meetings, user, webhookEvents } from "@/db/schema";
+import { reserveAskAiReply } from "@/modules/meetings/server/ask-ai-rate-limit";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
@@ -361,6 +362,46 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     }
 
     if (userId !== existingAgent.id) {
+      const decision = await reserveAskAiReply(db, channelId, userId, eventId);
+      if (decision === "skip") return NextResponse.json({ status: "ok" });
+
+      const channel = streamChat.channel("messaging", channelId);
+      const sendReply = async (reply: string) => {
+        const avatarUrl = generateAvatarUri({
+          seed: existingAgent.name,
+          variant: "botttsNeutral",
+        });
+
+        try {
+          await runEffect("chat-user", () =>
+            streamChat.upsertUser({
+              id: existingAgent.id,
+              name: existingAgent.name,
+              image: avatarUrl,
+            })
+          );
+
+          await runEffect("reply", () =>
+            channel.sendMessage({
+              text: reply,
+              user: {
+                id: existingAgent.id,
+                name: existingAgent.name,
+                image: avatarUrl,
+              },
+            })
+          );
+        } catch (error) {
+          console.error("Failed to send Ask AI message via Stream Chat:", error);
+          throw error;
+        }
+      };
+
+      if (decision === "notify") {
+        await sendReply("You've reached the Ask AI limit for this meeting. Please try again later.");
+        return NextResponse.json({ status: "ok" });
+      }
+
       const transcriptContext = await loadTranscriptContext(
         existingMeeting.transcriptUrl
       );
@@ -382,9 +423,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         existingMeeting.agenda
       )}`;
 
-      const channel = streamChat.channel("messaging", channelId);
       await channel.watch();
-
       const previousMessages = channel.state.messages
         .slice(-5)
         .filter((msg) => msg.text && msg.text.trim() !== "")
@@ -419,34 +458,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         );
       }
 
-      const avatarUrl = generateAvatarUri({
-        seed: existingAgent.name,
-        variant: "botttsNeutral",
-      });
-
-      try {
-        await runEffect("chat-user", () =>
-          streamChat.upsertUser({
-            id: existingAgent.id,
-            name: existingAgent.name,
-            image: avatarUrl,
-          })
-        );
-
-        await runEffect("reply", () =>
-          channel.sendMessage({
-            text: GPTResponseText,
-            user: {
-              id: existingAgent.id,
-              name: existingAgent.name,
-              image: avatarUrl,
-            },
-          })
-        );
-      } catch (error) {
-        console.error("Failed to send Ask AI message via Stream Chat:", error);
-        throw error;
-      }
+      await sendReply(GPTResponseText);
     }
   }
 

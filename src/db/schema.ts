@@ -8,6 +8,8 @@ import {
   pgEnum,
   real,
   index,
+  integer,
+  primaryKey,
   uniqueIndex,
   check,
 } from "drizzle-orm/pg-core";
@@ -111,6 +113,19 @@ export const meetings = pgTable("meetings", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
+
+// One reusable window per meeting and Stream sender, including after a restart.
+export const askAiRateLimits = pgTable(
+  "ask_ai_rate_limits",
+  {
+    meetingId: text("meeting_id").notNull().references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    windowStart: timestamp("window_start", { withTimezone: true }).notNull().defaultNow(),
+    requests: integer("requests").notNull().default(1),
+    noticeEventId: text("notice_event_id"),
+  },
+  (table) => [primaryKey({ columns: [table.meetingId, table.userId] })]
+);
 
 export const decisionItemType = pgEnum("decision_item_type", [
   "decision",
