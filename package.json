@@ -10,6 +10,7 @@
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
     "dev:webhook": "ngrok http --url=unappropriable-maribel-nondictatorially.ngrok-free.dev 3000",
+    "test": "node --import tsx --test \"src/**/__tests__/*.test.ts\"",
     "test:call-duration": "node --import tsx --test src/modules/call/utils/__tests__/call-duration.test.ts",
     "test:decision-items": "node --import tsx --test src/modules/meetings/server/__tests__/decision-items.test.ts"
   },

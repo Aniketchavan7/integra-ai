@@ -165,6 +165,26 @@ The project uses npm and declares React 19. Install dependencies using the peer-
 npm install --legacy-peer-deps
 ```
 
+### Run Tests
+
+The TypeScript unit tests use Node's built-in test runner with the repository's
+`tsx` development dependency. Use Node.js 20.13 or newer. After installing
+dependencies, run the full maintained `*.test.ts` suite with:
+
+```bash
+npm test
+```
+
+To run an individual supported suite:
+
+```bash
+npm run test:call-duration
+npm run test:decision-items
+```
+
+These commands run only their respective focused test files; `npm test` runs
+all matching TypeScript test files under `src/**/__tests__`.
+
 ### Start the Next.js Application
 
 Start the local development server:
@@ -255,7 +275,9 @@ npm run dev
 | `npm run db:push` | Applies the Drizzle schema to the database. |
 | `npm run db:studio` | Opens Drizzle Studio. |
 | `npm run dev:webhook` | Starts the configured ngrok tunnel. |
+| `npm test` | Runs all maintained TypeScript test files under `src/**/__tests__`. |
 | `npm run test:call-duration` | Runs the call-duration tests. |
+| `npm run test:decision-items` | Runs the meeting decision-items tests. |
 
 For `dev:webhook` to work, configure your own ngrok static domain in the `dev:webhook` script in `package.json`.
 
