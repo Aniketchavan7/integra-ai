@@ -54,7 +54,7 @@ import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-t
 import { withRegularStreamRole } from "./stream-user";
 import { toTranscriptTRPCError } from "./transcript-trpc-error";
 import { inngest } from "@/inngest/client";
-import { SUMMARY_FAILURE_MESSAGE } from "../utils/summary-processing";
+import { canRetrySummary } from "../utils/summary-processing";
 import {
   computeSpeakerAnalytics,
   UNKNOWN_SPEAKER_ID,
@@ -233,10 +233,11 @@ export const meetingsRouter = createTRPCRouter({
       if (meeting.status === "processing") {
         throw new TRPCError({ code: "CONFLICT", message: "Summary processing is already in progress" });
       }
-      if (meeting.summary !== SUMMARY_FAILURE_MESSAGE || !meeting.transcriptUrl) {
+      if (!canRetrySummary(meeting)) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "This meeting cannot be retried" });
       }
 
+      const previousSummary = meeting.summary!;
       const [claimedMeeting] = await db
         .update(meetings)
         .set({ status: "processing", summary: null, updatedAt: new Date() })
@@ -245,7 +246,7 @@ export const meetingsRouter = createTRPCRouter({
             eq(meetings.id, input.id),
             eq(meetings.userId, ctx.auth.user.id),
             eq(meetings.status, "cancelled"),
-            eq(meetings.summary, SUMMARY_FAILURE_MESSAGE)
+            eq(meetings.summary, previousSummary)
           )
         )
         .returning();
@@ -267,7 +268,7 @@ export const meetingsRouter = createTRPCRouter({
       } catch (error) {
         await db
           .update(meetings)
-          .set({ status: "cancelled", summary: SUMMARY_FAILURE_MESSAGE })
+          .set({ status: "cancelled", summary: previousSummary, updatedAt: new Date() })
           .where(and(eq(meetings.id, claimedMeeting.id), eq(meetings.status, "processing")));
         console.error("Failed to dispatch meeting summary retry", { meetingId: claimedMeeting.id, error });
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Unable to retry summary processing" });

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
@@ -10,7 +10,11 @@ import {
 } from "@/lib/email";
 import { redactPiiText, redactPiiValue } from "@/lib/pii-redaction";
 import { openaiModels } from "@/lib/openai-models";
-import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
+import {
+  PROCESSING_TIMEOUT_MS,
+  SUMMARY_FAILURE_MESSAGE,
+  TRANSCRIPT_TIMEOUT_MESSAGE,
+} from "@/modules/meetings/utils/summary-processing";
 import { db } from "@/db";
 import {
   agents,
@@ -766,6 +770,50 @@ export const meetingsDeletionProcessor = inngest.createFunction(
       return {
         status: result.request?.status ?? "unknown",
         claimed: result.claimed,
+      };
+    });
+  }
+);
+
+/**
+ * Periodically finds meetings stuck in `processing` with no transcript URL
+ * beyond `PROCESSING_TIMEOUT_MS` (30 minutes) and marks them failed with a
+ * clear message. Guarded by status + empty/whitespace transcriptUrl so a
+ * transcript arriving concurrently is never overwritten.
+ */
+export const failStuckProcessingMeetings = inngest.createFunction(
+  { id: "meetings/fail-stuck-processing" },
+  { cron: "*/10 * * * *" },
+  async ({ step }) => {
+    return step.run("mark-stuck-meetings-failed", async () => {
+      const now = new Date();
+      const cutoff = new Date(now.getTime() - PROCESSING_TIMEOUT_MS);
+
+      const updated = await db
+        .update(meetings)
+        .set({
+          status: "cancelled",
+          summary: TRANSCRIPT_TIMEOUT_MESSAGE,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(meetings.status, "processing"),
+            or(
+              isNull(meetings.transcriptUrl),
+              sql`btrim(${meetings.transcriptUrl}) = ''`
+            ),
+            or(
+              lte(meetings.endedAt, cutoff),
+              and(isNull(meetings.endedAt), lte(meetings.updatedAt, cutoff))
+            )
+          )
+        )
+        .returning({ id: meetings.id });
+
+      return {
+        failedCount: updated.length,
+        meetingIds: updated.map((row) => row.id),
       };
     });
   }
