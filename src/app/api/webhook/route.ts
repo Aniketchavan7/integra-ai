@@ -72,7 +72,7 @@ async function loadTranscriptContext(transcriptUrl: string | null) {
       const remaining = MAX_TRANSCRIPT_CONTEXT_CHARS - context.length;
       if (remaining <= 0) break;
       if (line.length > remaining) {
-        context += `${line.slice(0, Math.max(0, remaining - 1))}Ã¢â‚¬Â¦`;
+        context += `${line.slice(0, Math.max(0, remaining - 1))}…`;
         break;
       }
       context += line;
