@@ -610,17 +610,21 @@ export const meetingsRouter = createTRPCRouter({
     }),
   updateRisk: protectedProcedure
     .input(
-      z.object({
-        id: z.string().min(1),
-        category: z.enum(RISK_CATEGORIES).optional(),
-        severity: z.enum(RISK_SEVERITIES).optional(),
-        status: z.enum(RISK_STATUSES).optional(),
-        title: z.string().trim().min(1).max(240).optional(),
-        description: z.string().trim().max(1_000).nullable().optional(),
-        ownerName: z.string().trim().max(120).nullable().optional(),
-        assignToMe: z.boolean().optional(),
-        clearOwner: z.boolean().optional(),
-      })
+      z
+        .object({
+          id: z.string().min(1),
+          category: z.enum(RISK_CATEGORIES).optional(),
+          severity: z.enum(RISK_SEVERITIES).optional(),
+          status: z.enum(RISK_STATUSES).optional(),
+          title: z.string().trim().min(1).max(240).optional(),
+          description: z.string().trim().max(1_000).nullable().optional(),
+          ownerName: z.string().trim().max(120).nullable().optional(),
+          assignToMe: z.boolean().optional(),
+          clearOwner: z.boolean().optional(),
+        })
+        .refine((val) => !(val.assignToMe && val.clearOwner), {
+          message: "Cannot pass both assignToMe and clearOwner",
+        })
     )
     .mutation(async ({ ctx, input }) => {
       const [existingRisk] = await db
@@ -655,7 +659,9 @@ export const meetingsRouter = createTRPCRouter({
           ? null
           : input.assignToMe
             ? ctx.auth.user.id
-            : undefined,
+            : input.ownerName !== undefined
+              ? null
+              : undefined,
       });
 
       try {

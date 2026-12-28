@@ -60,7 +60,9 @@ CREATE TABLE "meeting_risk_alerts" (
   "acknowledged_at" timestamp,
   "dedup_key" text NOT NULL,
   "created_at" timestamp DEFAULT now() NOT NULL,
-  "updated_at" timestamp DEFAULT now() NOT NULL
+  "updated_at" timestamp DEFAULT now() NOT NULL,
+  CONSTRAINT "meeting_risk_alerts_risk_count_non_negative"
+    CHECK ("risk_count" >= 0)
 );
 
 CREATE UNIQUE INDEX "meeting_risk_alerts_meeting_dedup_idx"
