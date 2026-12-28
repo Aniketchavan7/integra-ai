@@ -1,6 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
+import { openaiModels } from "@/lib/openai-models";
 import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
 import { db } from "@/db";
 import { agents, meetingDecisionItems, meetings, user } from "@/db/schema";
@@ -152,7 +153,7 @@ export const meetingsProcessing = inngest.createFunction(
         meetingContext?.name ?? "",
         meetingContext?.agenda
       ),
-      model: openai({ model: "gpt-4o", apiKey: process.env.OPENAI_API_KEY }),
+      model: openai({ model: openaiModels.summary, apiKey: process.env.OPENAI_API_KEY }),
     });
 
     const { output } = await summarizer.run(
@@ -185,7 +186,7 @@ export const meetingsProcessing = inngest.createFunction(
       const extractor = createAgent({
         name: "decision-extractor",
         system: decisionExtractorInstructions,
-        model: openai({ model: "gpt-4o", apiKey: process.env.OPENAI_API_KEY }),
+        model: openai({ model: openaiModels.decision, apiKey: process.env.OPENAI_API_KEY }),
       });
 
       return extractAndStoreDecisionItems({
