@@ -13,6 +13,7 @@ import {
   getTableColumns,
   gte,
   ilike,
+  isNull,
   lte,
   inArray,
   sql,
@@ -24,7 +25,10 @@ import {
   meetingAccessPolicies,
   meetingDecisionItems,
   meetingMediaAccessLogs,
+  meetingRiskAlerts,
+  meetingRisks,
   meetings,
+  riskAlertPreferences,
   user,
 } from "@/db/schema";
 import { streamVideo } from "@/lib/stream-video";
@@ -62,9 +66,27 @@ import {
   recordMediaAccessEvent,
   toMediaTRPCError,
 } from "./media-access-service";
+import {
+  buildRiskUpdate,
+  DEFAULT_RISK_ALERT_PREFERENCES,
+  RISK_CATEGORIES,
+  RISK_SEVERITIES,
+  RISK_STATUSES,
+  riskAlertPreferencesSchema,
+} from "./risk-detection";
 
 const decisionItemSelection = {
   ...getTableColumns(meetingDecisionItems),
+  owner: {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    image: user.image,
+  },
+};
+
+const meetingRiskSelection = {
+  ...getTableColumns(meetingRisks),
   owner: {
     id: user.id,
     name: user.name,
@@ -542,6 +564,313 @@ export const meetingsRouter = createTRPCRouter({
       }
       return removedItem;
     }),
+  getRisks: protectedProcedure
+    .input(
+      z.object({
+        meetingId: z.string().min(1),
+        category: z.enum(RISK_CATEGORIES).nullish(),
+        severity: z.enum(RISK_SEVERITIES).nullish(),
+        status: z.enum(RISK_STATUSES).nullish(),
+      })
+    )
+    .query(async ({ ctx, input }) => {
+      const [existingMeeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+
+      return db
+        .select(meetingRiskSelection)
+        .from(meetingRisks)
+        .leftJoin(user, eq(meetingRisks.ownerUserId, user.id))
+        .where(
+          and(
+            eq(meetingRisks.meetingId, input.meetingId),
+            eq(meetingRisks.userId, ctx.auth.user.id),
+            input.category ? eq(meetingRisks.category, input.category) : undefined,
+            input.severity ? eq(meetingRisks.severity, input.severity) : undefined,
+            input.status ? eq(meetingRisks.status, input.status) : undefined
+          )
+        )
+        .orderBy(
+          sql`case ${meetingRisks.status} when 'open' then 0 when 'resolved' then 1 else 2 end`,
+          sql`case ${meetingRisks.severity} when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end`,
+          desc(meetingRisks.createdAt),
+          desc(meetingRisks.id)
+        );
+    }),
+  updateRisk: protectedProcedure
+    .input(
+      z.object({
+        id: z.string().min(1),
+        category: z.enum(RISK_CATEGORIES).optional(),
+        severity: z.enum(RISK_SEVERITIES).optional(),
+        status: z.enum(RISK_STATUSES).optional(),
+        title: z.string().trim().min(1).max(240).optional(),
+        description: z.string().trim().max(1_000).nullable().optional(),
+        ownerName: z.string().trim().max(120).nullable().optional(),
+        assignToMe: z.boolean().optional(),
+        clearOwner: z.boolean().optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const [existingRisk] = await db
+        .select()
+        .from(meetingRisks)
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+
+      const fields = buildRiskUpdate(existingRisk, {
+        category: input.category,
+        severity: input.severity,
+        status: input.status,
+        title: input.title,
+        description: input.description,
+        ownerName: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.name
+            : input.ownerName,
+        ownerUserId: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.id
+            : undefined,
+      });
+
+      try {
+        const [updatedRisk] = await db
+          .update(meetingRisks)
+          .set(fields)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
+          )
+          .returning();
+
+        if (!updatedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+        return updatedRisk;
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Another risk with the same category and title already exists in this meeting",
+          });
+        }
+        throw error;
+      }
+    }),
+  resolveRisk: protectedProcedure
+    .input(
+      z.object({
+        id: z.string().min(1),
+        status: z.enum(RISK_STATUSES),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const [existingRisk] = await db
+        .select()
+        .from(meetingRisks)
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+
+      const [updatedRisk] = await db
+        .update(meetingRisks)
+        .set(buildRiskUpdate(existingRisk, { status: input.status }))
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!updatedRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+      return updatedRisk;
+    }),
+  removeRisk: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const [removedRisk] = await db
+        .delete(meetingRisks)
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!removedRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+      return removedRisk;
+    }),
+  getRiskAlertPreferences: protectedProcedure.query(async ({ ctx }) => {
+    const [existing] = await db
+      .select()
+      .from(riskAlertPreferences)
+      .where(eq(riskAlertPreferences.userId, ctx.auth.user.id));
+
+    return (
+      existing ?? {
+        id: null,
+        userId: ctx.auth.user.id,
+        ...DEFAULT_RISK_ALERT_PREFERENCES,
+        createdAt: null,
+        updatedAt: null,
+      }
+    );
+  }),
+  updateRiskAlertPreferences: protectedProcedure
+    .input(riskAlertPreferencesSchema)
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [saved] = await db
+        .insert(riskAlertPreferences)
+        .values({
+          userId: ctx.auth.user.id,
+          enabled: input.enabled,
+          inAppEnabled: input.inAppEnabled,
+          minSeverity: input.minSeverity,
+          minConfidence: input.minConfidence,
+          categories: input.categories,
+          digestOnly: input.digestOnly,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: riskAlertPreferences.userId,
+          set: {
+            enabled: input.enabled,
+            inAppEnabled: input.inAppEnabled,
+            minSeverity: input.minSeverity,
+            minConfidence: input.minConfidence,
+            categories: input.categories,
+            digestOnly: input.digestOnly,
+            updatedAt: now,
+          },
+        })
+        .returning();
+
+      return saved;
+    }),
+  getRiskAlerts: protectedProcedure
+    .input(
+      z
+        .object({
+          meetingId: z.string().min(1).optional(),
+          includeAcknowledged: z.boolean().default(false),
+        })
+        .default({ includeAcknowledged: false })
+    )
+    .query(async ({ ctx, input }) => {
+      return db
+        .select({
+          ...getTableColumns(meetingRiskAlerts),
+          meetingName: meetings.name,
+        })
+        .from(meetingRiskAlerts)
+        .innerJoin(meetings, eq(meetingRiskAlerts.meetingId, meetings.id))
+        .where(
+          and(
+            eq(meetingRiskAlerts.userId, ctx.auth.user.id),
+            eq(meetings.userId, ctx.auth.user.id),
+            input.meetingId
+              ? eq(meetingRiskAlerts.meetingId, input.meetingId)
+              : undefined,
+            input.includeAcknowledged
+              ? undefined
+              : isNull(meetingRiskAlerts.acknowledgedAt)
+          )
+        )
+        .orderBy(desc(meetingRiskAlerts.createdAt), desc(meetingRiskAlerts.id))
+        .limit(50);
+    }),
+  acknowledgeRiskAlert: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [updated] = await db
+        .update(meetingRiskAlerts)
+        .set({ acknowledgedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(meetingRiskAlerts.id, input.id),
+            eq(meetingRiskAlerts.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!updated) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk alert not found",
+        });
+      }
+      return updated;
+    }),
+  acknowledgeAllRiskAlerts: protectedProcedure.mutation(async ({ ctx }) => {
+    const now = new Date();
+    const updated = await db
+      .update(meetingRiskAlerts)
+      .set({ acknowledgedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(meetingRiskAlerts.userId, ctx.auth.user.id),
+          isNull(meetingRiskAlerts.acknowledgedAt)
+        )
+      )
+      .returning({ id: meetingRiskAlerts.id });
+
+    return { count: updated.length };
+  }),
   generateToken: protectedProcedure.mutation(async ({ ctx }) => {
     await streamVideo.upsertUsers([
       withRegularStreamRole({
