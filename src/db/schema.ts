@@ -7,6 +7,7 @@ import {
   boolean,
   pgEnum,
   real,
+  integer,
   index,
   uniqueIndex,
   check,
@@ -230,3 +231,95 @@ export const meetingTaskAudit = pgTable("meeting_task_audit", {
   newValue: text("new_value"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
+
+export const meetingMediaAssetType = pgEnum("meeting_media_asset_type", [
+  "recording",
+  "transcript",
+]);
+
+export const meetingMediaAccessAction = pgEnum("meeting_media_access_action", [
+  "issue_url",
+  "download",
+  "transcript_view",
+]);
+
+export const meetingMediaAccessOutcome = pgEnum(
+  "meeting_media_access_outcome",
+  ["allowed", "denied"]
+);
+
+// Per-meeting media access policy (issue #219). Scoped to `userId` while
+// workspace membership is personal; `policyVersion` increments on every policy
+// change or revocation so previously minted signed URLs cannot be reused.
+export const meetingAccessPolicies = pgTable(
+  "meeting_access_policies",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    allowRecording: boolean("allow_recording").notNull().default(true),
+    allowTranscript: boolean("allow_transcript").notNull().default(true),
+    ttlSeconds: integer("ttl_seconds").notNull().default(300),
+    policyVersion: integer("policy_version").notNull().default(1),
+    revokedAt: timestamp("revoked_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("meeting_access_policies_meeting_idx").on(table.meetingId),
+    index("meeting_access_policies_user_idx").on(table.userId),
+    check(
+      "meeting_access_policies_ttl_range",
+      sql`${table.ttlSeconds} >= 60 AND ${table.ttlSeconds} <= 3600`
+    ),
+    check(
+      "meeting_access_policies_version_positive",
+      sql`${table.policyVersion} >= 1`
+    ),
+  ]
+);
+
+// Audit trail for recording/transcript access attempts (issue #219).
+// `meetingId` uses SET NULL so audit entries survive meeting deletion, while
+// `targetMeetingId` retains the requested meeting identifier. Signed URLs and
+// raw tokens are never stored here.
+export const meetingMediaAccessLogs = pgTable(
+  "meeting_media_access_logs",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id").notNull(),
+    actorUserId: text("actor_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    assetType: meetingMediaAssetType("asset_type").notNull(),
+    action: meetingMediaAccessAction("action").notNull(),
+    outcome: meetingMediaAccessOutcome("outcome").notNull(),
+    denialReason: text("denial_reason"),
+    policyVersion: integer("policy_version"),
+    tokenId: text("token_id"),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("meeting_media_access_logs_target_meeting_created_idx").on(
+      table.targetMeetingId,
+      table.createdAt
+    ),
+    index("meeting_media_access_logs_actor_created_idx").on(
+      table.actorUserId,
+      table.createdAt
+    ),
+  ]
+);

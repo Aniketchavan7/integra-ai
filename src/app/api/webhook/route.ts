@@ -13,7 +13,13 @@ import {
 } from "@stream-io/node-sdk";
 
 import { db } from "@/db";
-import { agents, meetings, user, webhookEvents } from "@/db/schema";
+import {
+  agents,
+  meetingAccessPolicies,
+  meetings,
+  user,
+  webhookEvents,
+} from "@/db/schema";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
@@ -21,6 +27,10 @@ import { generateAvatarUri } from "@/lib/avatar";
 import { streamChat } from "@/lib/stream-chat";
 import { shouldEndCallAfterParticipantLeft } from "@/modules/call/server/participant-left";
 import { fetchTranscriptText, parseTranscript } from "@/modules/meetings/server/fetch-transcript";
+import {
+  resolveEffectiveMediaPolicy,
+  validateProviderAssetUrl,
+} from "@/modules/meetings/server/media-access";
 import { buildMeetingAgentInstructions } from "@/modules/meetings/utils/build-meeting-agent-instructions";
 import { verifyWebhookApiKey } from "@/lib/webhook-auth";
 
@@ -268,13 +278,15 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    const transcriptUrl = event.call_transcription?.url?.trim();
-    if (!transcriptUrl) {
+    const rawTranscriptUrl = event.call_transcription?.url?.trim();
+    const validatedTranscript = validateProviderAssetUrl(rawTranscriptUrl);
+    if (!validatedTranscript.ok) {
       return NextResponse.json(
-        { error: "Missing transcript URL" },
+        { error: "Invalid or missing transcript URL" },
         { status: 400 }
       );
     }
+    const transcriptUrl = validatedTranscript.url;
 
     const [updatedMeeting] = await db
       .update(meetings)
@@ -306,13 +318,15 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    const recordingUrl = event.call_recording?.url?.trim();
-    if (!recordingUrl) {
+    const rawRecordingUrl = event.call_recording?.url?.trim();
+    const validatedRecording = validateProviderAssetUrl(rawRecordingUrl);
+    if (!validatedRecording.ok) {
       return NextResponse.json(
-        { error: "Missing recording URL" },
+        { error: "Invalid or missing recording URL" },
         { status: 400 }
       );
     }
+    const recordingUrl = validatedRecording.url;
 
     const [updatedMeeting] = await db
       .update(meetings)
@@ -361,9 +375,15 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     }
 
     if (userId !== existingAgent.id) {
-      const transcriptContext = await loadTranscriptContext(
-        existingMeeting.transcriptUrl
-      );
+      const [policyRow] = await db
+        .select()
+        .from(meetingAccessPolicies)
+        .where(eq(meetingAccessPolicies.meetingId, existingMeeting.id));
+      const effectivePolicy = resolveEffectiveMediaPolicy(policyRow);
+      const transcriptContext =
+        effectivePolicy.revokedAt === null && effectivePolicy.allowTranscript
+          ? await loadTranscriptContext(existingMeeting.transcriptUrl)
+          : null;
       const askAiInstructions = `
       You are an AI assistant helping the user revisit a recently completed meeting.
 
