@@ -27,6 +27,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { GeneratedAvatar } from "@/components/generated-avatar";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { EmailNotificationPreferencesCard } from "../components/email-notification-preferences-card";
 import { PiiRedactionPreferencesCard } from "../components/pii-redaction-preferences-card";
 import { RetentionSettingsSection } from "@/modules/retention/ui/components/retention-settings-section";
 import { RiskAlertPreferencesCard } from "../components/risk-alert-preferences-card";
@@ -349,6 +350,9 @@ export const SettingsView = ({
 
       {/* Post-Meeting Risk Alert Preferences */}
       <RiskAlertPreferencesCard />
+
+      {/* Opt-In Email Notifications */}
+      <EmailNotificationPreferencesCard />
 
       {/* Active Sessions */}
       <Card>

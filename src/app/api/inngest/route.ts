@@ -7,6 +7,7 @@ import {
   meetingsRetentionSweep,
   meetingsRetentionUserSweep,
   recoverStaleWebhooks,
+  upcomingMeetingReminders,
 } from "@/inngest/functions";
 
 export const { GET, POST, PUT } = serve({
@@ -18,5 +19,6 @@ export const { GET, POST, PUT } = serve({
     meetingsRetentionUserSweep,
     deliverWebhook,
     recoverStaleWebhooks,
+    upcomingMeetingReminders,
   ],
 });

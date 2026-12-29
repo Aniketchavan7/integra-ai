@@ -128,6 +128,7 @@ export const meetings = pgTable("meetings", {
   transcriptPurgedAt: timestamp("transcript_purged_at"),
   recordingPurgedAt: timestamp("recording_purged_at"),
   redactedAt: timestamp("redacted_at"),
+  reminderSentAt: timestamp("reminder_sent_at"),
 });
 
 // One reusable window per meeting and Stream sender, including after a restart.
@@ -862,5 +863,32 @@ export const webhookDeliveries = pgTable(
       table.status,
       table.lockedAt
     ),
+  ]
+);
+
+export const emailNotificationPreferences = pgTable(
+  "email_notification_preferences",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    enabled: boolean("enabled").notNull().default(false),
+    meetingSummariesEnabled: boolean("meeting_summaries_enabled")
+      .notNull()
+      .default(true),
+    riskAlertsEnabled: boolean("risk_alerts_enabled").notNull().default(true),
+    upcomingRemindersEnabled: boolean("upcoming_reminders_enabled")
+      .notNull()
+      .default(true),
+    digestOnly: boolean("digest_only").notNull().default(false),
+    unsubscribedAt: timestamp("unsubscribed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("email_notification_preferences_user_idx").on(table.userId),
   ]
 );
