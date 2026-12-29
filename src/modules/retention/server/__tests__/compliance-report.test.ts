@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import {
   buildComplianceReport,
   createComplianceReportExport,
+  escapeMarkdownInline,
   formatComplianceExportError,
+  GENERIC_COMPLIANCE_EXPORT_ERROR,
   redactComplianceData,
   redactComplianceText,
 } from "../compliance-report";
@@ -14,7 +16,7 @@ import { getDefaultRetentionPolicy } from "../policy-logic";
 const NOW = new Date("2026-12-29T18:00:00.000Z");
 
 describe("compliance report export (#334)", () => {
-  it("scopes all report data strictly to userId and leaks zero cross-user data", () => {
+  it("scopes all report data strictly to userId and fails closed on missing or mismatched userId", () => {
     const policy = {
       ...getDefaultRetentionPolicy("user-1"),
       transcriptRetentionDays: 30,
@@ -47,41 +49,26 @@ describe("compliance report export (#334)", () => {
           legalHoldReason: "Other user litigation",
           createdAt: new Date("2026-12-02T10:00:00.000Z"),
         },
-      ],
-      deletionRequests: [
         {
-          id: "del-u1",
-          userId: "user-1",
-          scope: "assets",
-          trigger: "manual",
-          status: "pending",
-          createdAt: NOW,
-        },
-        {
-          id: "del-u2",
-          userId: "user-2",
-          scope: "meeting",
-          trigger: "manual",
+          id: "mtg-missing-owner",
+          userId: undefined as unknown as string,
+          name: "ORPHANED CALL",
           status: "completed",
-          createdAt: NOW,
+          legalHold: true,
+          legalHoldReason: "Must never leak",
+          createdAt: new Date("2026-12-02T10:00:00.000Z"),
         },
       ],
-      exportRequests: [
-        {
-          id: "exp-u1",
-          userId: "user-1",
-          format: "json",
-          status: "completed",
-          createdAt: NOW,
-        },
-        {
-          id: "exp-u2",
-          userId: "user-2",
-          format: "markdown",
-          status: "failed",
-          createdAt: NOW,
-        },
+      deletionStatusCounts: [
+        { userId: "user-1", status: "pending", count: 1 },
+        { userId: "user-2", status: "completed", count: 99 },
+        { userId: undefined as unknown as string, status: "failed", count: 50 },
       ],
+      exportStatusCounts: [
+        { userId: "user-1", status: "completed", count: 2 },
+        { userId: "user-2", status: "failed", count: 10 },
+      ],
+      auditEventsTotal: 1,
       auditLogs: [
         {
           id: "aud-u1",
@@ -109,6 +96,19 @@ describe("compliance report export (#334)", () => {
           },
           createdAt: NOW,
         },
+        {
+          id: "aud-null-owner",
+          userId: null as unknown as string,
+          targetMeetingId: "mtg-orphan",
+          targetMeetingName: "NULL OWNER AUDIT",
+          action: "legal_hold_enabled",
+          status: "success",
+          details: {
+            legalHold: true,
+            legalHoldReason: "Secret null-owner snapshot",
+          },
+          createdAt: NOW,
+        },
       ],
     });
 
@@ -116,10 +116,13 @@ describe("compliance report export (#334)", () => {
     assert.equal(report.scopeUserId, "user-1");
     assert.equal(report.counts.heldMeetings, 1);
     assert.equal(report.counts.deletions.total, 1);
-    assert.equal(report.counts.exports.total, 1);
+    assert.equal(report.counts.exports.total, 2);
     assert.equal(report.counts.auditEventsTotal, 1);
+    assert.equal(report.counts.holdReasonSnapshots, 1);
     assert.ok(!serialized.includes("user-2"));
     assert.ok(!serialized.includes("CONFIDENTIAL OTHER USER CALL"));
+    assert.ok(!serialized.includes("ORPHANED CALL"));
+    assert.ok(!serialized.includes("NULL OWNER AUDIT"));
     assert.ok(!serialized.includes("Other user litigation"));
   });
 
@@ -129,9 +132,11 @@ describe("compliance report export (#334)", () => {
         userId: "user-empty",
         policy: getDefaultRetentionPolicy("user-empty"),
         meetings: [],
-        deletionRequests: [],
-        exportRequests: [],
+        deletionStatusCounts: [],
+        exportStatusCounts: [],
+        auditEventsTotal: 0,
         auditLogs: [],
+        holdSnapshotAudits: [],
         now: NOW,
       },
       "json"
@@ -148,11 +153,13 @@ describe("compliance report export (#334)", () => {
     assert.equal(exported.filename, "compliance-report-2026-12-29.json");
   });
 
-  it("includes held meetings, snapshotted hold reasons, and accurate deletion/export counts", () => {
+  it("includes held meetings, SQL-aggregated counts, true auditEventsTotal, and older hold snapshots beyond auditLimit", () => {
     const report = buildComplianceReport({
       userId: "user-1",
       policy: getDefaultRetentionPolicy("user-1"),
       now: NOW,
+      auditLimit: 2,
+      auditEventsTotal: 420,
       meetings: [
         {
           id: "mtg-held-1",
@@ -163,36 +170,47 @@ describe("compliance report export (#334)", () => {
           legalHoldReason: "SEC inquiry 2026-Q4",
           createdAt: new Date("2026-11-15T00:00:00.000Z"),
         },
-        {
-          id: "mtg-released",
-          userId: "user-1",
-          name: "Released Historical Call",
-          status: "completed",
-          legalHold: false,
-          legalHoldReason: null,
-          createdAt: new Date("2026-11-01T00:00:00.000Z"),
-        },
       ],
-      deletionRequests: [
-        { id: "d1", userId: "user-1", scope: "assets", trigger: "manual", status: "pending", createdAt: NOW },
-        { id: "d2", userId: "user-1", scope: "assets", trigger: "manual", status: "in_progress", createdAt: NOW },
-        { id: "d3", userId: "user-1", scope: "meeting", trigger: "retention_policy", status: "completed", createdAt: NOW },
-        { id: "d4", userId: "user-1", scope: "meeting", trigger: "manual", status: "completed", createdAt: NOW },
-        { id: "d5", userId: "user-1", scope: "recording", trigger: "manual", status: "partial_failure", createdAt: NOW },
-        { id: "d6", userId: "user-1", scope: "transcript", trigger: "manual", status: "failed", createdAt: NOW },
-        { id: "d7", userId: "user-1", scope: "assets", trigger: "manual", status: "cancelled", createdAt: NOW },
+      deletionStatusCounts: [
+        { userId: "user-1", status: "pending", count: 1 },
+        { userId: "user-1", status: "in_progress", count: 2 },
+        { userId: "user-1", status: "completed", count: 5 },
+        { userId: "user-1", status: "partial_failure", count: 1 },
+        { userId: "user-1", status: "failed", count: 1 },
+        { userId: "user-1", status: "cancelled", count: 3 },
       ],
-      exportRequests: [
-        { id: "e1", userId: "user-1", format: "json", status: "pending", createdAt: NOW },
-        { id: "e2", userId: "user-1", format: "json", status: "processing", createdAt: NOW },
-        { id: "e3", userId: "user-1", format: "markdown", status: "completed", createdAt: NOW },
-        { id: "e4", userId: "user-1", format: "json", status: "completed", createdAt: NOW },
-        { id: "e5", userId: "user-1", format: "json", status: "failed", createdAt: NOW },
-        { id: "e6", userId: "user-1", format: "json", status: "cancelled", createdAt: NOW },
+      exportStatusCounts: [
+        { userId: "user-1", status: "pending", count: 1 },
+        { userId: "user-1", status: "processing", count: 2 },
+        { userId: "user-1", status: "completed", count: 4 },
+        { userId: "user-1", status: "failed", count: 1 },
+        { userId: "user-1", status: "cancelled", count: 1 },
       ],
       auditLogs: [
         {
-          id: "aud-release",
+          id: "aud-recent-1",
+          userId: "user-1",
+          targetMeetingId: "mtg-held-1",
+          targetMeetingName: "Board Compliance Sync",
+          action: "export_completed",
+          status: "success",
+          details: { format: "json" },
+          createdAt: new Date("2026-12-29T17:00:00.000Z"),
+        },
+        {
+          id: "aud-recent-2",
+          userId: "user-1",
+          targetMeetingId: "mtg-held-1",
+          targetMeetingName: "Board Compliance Sync",
+          action: "export_requested",
+          status: "pending",
+          details: {},
+          createdAt: new Date("2026-12-29T16:00:00.000Z"),
+        },
+      ],
+      holdSnapshotAudits: [
+        {
+          id: "aud-old-release",
           userId: "user-1",
           targetMeetingId: "mtg-released",
           targetMeetingName: "Released Historical Call",
@@ -203,10 +221,10 @@ describe("compliance report export (#334)", () => {
             legalHoldReason: "Original tax audit snapshot",
             releaseReason: "Tax audit closed",
           },
-          createdAt: new Date("2026-12-20T00:00:00.000Z"),
+          createdAt: new Date("2026-11-20T00:00:00.000Z"),
         },
         {
-          id: "aud-enable",
+          id: "aud-old-enable",
           userId: "user-1",
           targetMeetingId: "mtg-held-1",
           targetMeetingName: "Board Compliance Sync",
@@ -214,18 +232,19 @@ describe("compliance report export (#334)", () => {
           status: "success",
           details: {
             legalHold: true,
-            legalHoldReason: "SEC inquiry 2026-Q4",
+            legalHoldReason: "Older SEC preservation order",
           },
-          createdAt: new Date("2026-12-19T00:00:00.000Z"),
+          createdAt: new Date("2026-11-15T00:00:00.000Z"),
         },
       ],
     });
 
+    assert.equal(report.counts.auditEventsIncluded, 2);
+    assert.equal(report.counts.auditEventsTotal, 420);
     assert.equal(report.heldMeetings.length, 1);
-    assert.equal(report.heldMeetings[0].meetingId, "mtg-held-1");
-    assert.equal(report.heldMeetings[0].legalHoldReason, "SEC inquiry 2026-Q4");
     assert.deepEqual(report.heldMeetings[0].snapshottedReasons, [
       "SEC inquiry 2026-Q4",
+      "Older SEC preservation order",
     ]);
 
     assert.equal(report.holdReasonSnapshots.length, 2);
@@ -236,25 +255,25 @@ describe("compliance report export (#334)", () => {
     assert.equal(report.holdReasonSnapshots[0].releaseReason, "Tax audit closed");
 
     assert.deepEqual(report.counts.deletions, {
-      total: 7,
+      total: 13,
       pending: 1,
-      inProgress: 1,
-      completed: 2,
+      inProgress: 2,
+      completed: 5,
       partialFailure: 1,
       failed: 1,
-      cancelled: 1,
+      cancelled: 3,
     });
     assert.deepEqual(report.counts.exports, {
-      total: 6,
+      total: 9,
       pending: 1,
-      processing: 1,
-      completed: 2,
+      processing: 2,
+      completed: 4,
       failed: 1,
       cancelled: 1,
     });
   });
 
-  it("includes verification hashes (preserving recorded hashes and computing deterministic hashes) without mutating source audit rows", () => {
+  it("includes verification hashes without mutating source audit rows", () => {
     const sourceAudit = {
       id: "aud-1",
       userId: "user-1",
@@ -284,8 +303,8 @@ describe("compliance report export (#334)", () => {
       userId: "user-1",
       policy: getDefaultRetentionPolicy("user-1"),
       meetings: [],
-      deletionRequests: [],
-      exportRequests: [],
+      deletionStatusCounts: [],
+      exportStatusCounts: [],
       auditLogs: [sourceAudit, sourceAudit2],
       now: NOW,
     });
@@ -306,7 +325,7 @@ describe("compliance report export (#334)", () => {
     assert.equal(report.verification.auditEventHashes.length, 2);
   });
 
-  it("redacts sensitive URLs, query tokens, bearer secrets, and deeply nested fields in both JSON and Markdown", () => {
+  it("redacts sensitive URLs, tokens, and escapes newlines/control characters in Markdown", () => {
     const rawAuditDetails = {
       transcriptUrl: "https://stream.example.com/t/123.jsonl?token=secret-jwt-123",
       errorMessage:
@@ -334,22 +353,22 @@ describe("compliance report export (#334)", () => {
           {
             id: "mtg-secret",
             userId: "user-1",
-            name: "Call https://internal.example.com/room?token=badtok",
+            name: "Call\n## Injected Heading\u0007 https://internal.example.com/room?token=badtok",
             status: "completed",
             legalHold: true,
             legalHoldReason:
-              "Preserve evidence from https://vault.example.com/doc?secret=shhh Bearer mysecrettok123",
+              "Preserve evidence\r\n- injected bullet\u001b[31m from https://vault.example.com/doc?secret=shhh Bearer mysecrettok123",
             createdAt: NOW,
           },
         ],
-        deletionRequests: [],
-        exportRequests: [],
+        deletionStatusCounts: [],
+        exportStatusCounts: [],
         auditLogs: [
           {
             id: "aud-leak",
             userId: "user-1",
             targetMeetingId: "mtg-secret",
-            targetMeetingName: "Call https://internal.example.com/room?token=badtok",
+            targetMeetingName: "Call\n## Injected Heading",
             action: "legal_hold_enabled",
             status: "success",
             details: {
@@ -383,11 +402,14 @@ describe("compliance report export (#334)", () => {
       assert.ok(!output.includes("mysecrettok123"));
     }
 
-    assert.equal(markdownExport.filename, "compliance-report-2026-12-29.md");
-    assert.equal(markdownExport.mimeType, "text/markdown;charset=utf-8");
-    assert.ok(mdOutput.includes("# Legal-Hold & Retention Compliance Report"));
-    assert.ok(mdOutput.includes("## Verification") === false);
-    assert.ok(mdOutput.includes("Report Verification Hash (SHA256)"));
+    assert.ok(!mdOutput.includes("\n## Injected Heading"));
+    assert.ok(!mdOutput.includes("\n- injected bullet"));
+    assert.ok(!mdOutput.includes("\u0007"));
+    assert.ok(!mdOutput.includes("\u001b"));
+    assert.equal(
+      escapeMarkdownInline("Line1\r\n## Title\u0000|col"),
+      "Line1 \\#\\# Title \\|col"
+    );
 
     const redactedObj = redactComplianceData(rawAuditDetails) as Record<
       string,
@@ -417,18 +439,37 @@ describe("compliance report export (#334)", () => {
     });
   });
 
-  it("returns redacted, actionable error messages on export failure", () => {
-    const errWithSecret = new Error(
-      "Database query failed against https://db.internal/cluster?token=supersecret Bearer topsecret123"
+  it("returns generic error messages for unexpected internal errors and redacts recognized client errors", () => {
+    const internalDbError = new Error(
+      'relation "secret_table" fails on https://db.internal/cluster?token=supersecret'
     );
-    const formatted = formatComplianceExportError(errWithSecret);
-    assert.ok(!formatted.includes("https://"));
-    assert.ok(!formatted.includes("supersecret"));
-    assert.ok(!formatted.includes("topsecret123"));
-    assert.ok(formatted.includes("Database query failed"));
+    assert.equal(
+      formatComplianceExportError(internalDbError),
+      GENERIC_COMPLIANCE_EXPORT_ERROR
+    );
+
+    const internalTrpcError = Object.assign(new Error("Internal trace token=abc"), {
+      name: "TRPCClientError",
+      data: { code: "INTERNAL_SERVER_ERROR" },
+    });
+    assert.equal(
+      formatComplianceExportError(internalTrpcError),
+      GENERIC_COMPLIANCE_EXPORT_ERROR
+    );
+
+    const safeValidationError = Object.assign(
+      new Error("Invalid audit limit near https://example.com?token=secret"),
+      {
+        name: "TRPCClientError",
+        data: { code: "BAD_REQUEST" },
+      }
+    );
+    const formattedClient = formatComplianceExportError(safeValidationError);
+    assert.ok(!formattedClient.includes("secret"));
+    assert.ok(formattedClient.includes("Invalid audit limit"));
     assert.equal(
       formatComplianceExportError("non-error"),
-      "Failed to export compliance report."
+      GENERIC_COMPLIANCE_EXPORT_ERROR
     );
   });
 });

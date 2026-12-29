@@ -1,21 +1,21 @@
 import { createHash } from "node:crypto";
 
 import type {
-  DeletionRequestStatus,
-  DeletionScope,
-  DeletionTrigger,
-  ExportFormat,
-  ExportStatus,
   RetentionPolicyConfig,
 } from "../types";
 import {
   type ComplianceReportFormat,
   formatComplianceExportError,
+  GENERIC_COMPLIANCE_EXPORT_ERROR,
   redactComplianceText,
 } from "../utils/compliance-redaction";
 
 export type { ComplianceReportFormat };
-export { formatComplianceExportError, redactComplianceText };
+export {
+  formatComplianceExportError,
+  GENERIC_COMPLIANCE_EXPORT_ERROR,
+  redactComplianceText,
+};
 
 const SENSITIVE_KEY_PATTERN =
   /^(?:.*_)?(?:url|uri|token|secret|password|passwd|authorization|auth_header|credential|credentials|api_key|apikey|cookie|cookies|private_key|signature|sig)$|(?:Url|Uri|Token|Secret|Password|Passwd|Authorization|Credential|Credentials|ApiKey|Cookie|Cookies|PrivateKey|Signature)$/i;
@@ -109,7 +109,7 @@ function computeSha256Hash(value: unknown): string {
 
 export interface ComplianceMeetingInput {
   id: string;
-  userId?: string;
+  userId: string;
   name: string;
   status: string;
   legalHold: boolean;
@@ -121,28 +121,15 @@ export interface ComplianceMeetingInput {
   createdAt: Date | string;
 }
 
-export interface ComplianceDeletionRequestInput {
-  id: string;
-  userId?: string;
-  scope: DeletionScope | string;
-  trigger: DeletionTrigger | string;
-  status: DeletionRequestStatus | string;
-  createdAt: Date | string;
-  completedAt?: Date | string | null;
-}
-
-export interface ComplianceExportRequestInput {
-  id: string;
-  userId?: string;
-  format: ExportFormat | string;
-  status: ExportStatus | string;
-  createdAt: Date | string;
-  completedAt?: Date | string | null;
+export interface ComplianceStatusCountInput {
+  userId: string;
+  status: string;
+  count: number;
 }
 
 export interface ComplianceAuditLogInput {
   id: string;
-  userId?: string | null;
+  userId: string;
   actorId?: string | null;
   meetingId?: string | null;
   targetMeetingId?: string | null;
@@ -159,9 +146,11 @@ export interface ComplianceReportInput {
   userId: string;
   policy: RetentionPolicyConfig;
   meetings: readonly ComplianceMeetingInput[];
-  deletionRequests: readonly ComplianceDeletionRequestInput[];
-  exportRequests: readonly ComplianceExportRequestInput[];
+  deletionStatusCounts: readonly ComplianceStatusCountInput[];
+  exportStatusCounts: readonly ComplianceStatusCountInput[];
+  auditEventsTotal?: number;
   auditLogs: readonly ComplianceAuditLogInput[];
+  holdSnapshotAudits?: readonly ComplianceAuditLogInput[];
   now?: Date;
   auditLimit?: number;
 }
@@ -258,10 +247,19 @@ function isOwnedByUser(
   rowUserId: string | null | undefined,
   scopeUserId: string
 ): boolean {
-  if (rowUserId === undefined) {
-    return true;
-  }
-  return rowUserId === scopeUserId;
+  return Boolean(rowUserId && scopeUserId && rowUserId === scopeUserId);
+}
+
+/**
+ * Strip/escape ASCII control characters, newlines, and Markdown inline
+ * delimiters so untrusted meeting names or hold reasons cannot inject
+ * headings, lists, or table cells into generated Markdown.
+ */
+export function escapeMarkdownInline(value: string): string {
+  return value
+    .replace(/[\r\n\u0000-\u001F\u007F]+/g, " ")
+    .replace(/([\\`*_{}[\]()#+\-!|<>])/g, "\\$1")
+    .trim();
 }
 
 function extractRecordedVerificationHash(
@@ -296,26 +294,33 @@ export function buildComplianceReport(
   const scopedMeetings = input.meetings.filter((m) =>
     isOwnedByUser(m.userId, input.userId)
   );
-  const scopedDeletions = input.deletionRequests.filter((d) =>
+  const scopedDeletionCounts = input.deletionStatusCounts.filter((d) =>
     isOwnedByUser(d.userId, input.userId)
   );
-  const scopedExports = input.exportRequests.filter((e) =>
+  const scopedExportCounts = input.exportStatusCounts.filter((e) =>
     isOwnedByUser(e.userId, input.userId)
   );
-  const scopedAudits = input.auditLogs.filter(
-    (a) => a.userId === undefined || a.userId === input.userId
+  const scopedAudits = input.auditLogs.filter((a) =>
+    isOwnedByUser(a.userId, input.userId)
   );
+  const scopedHoldSnapshotAudits = (
+    input.holdSnapshotAudits ?? input.auditLogs
+  ).filter((a) => isOwnedByUser(a.userId, input.userId));
 
-  const sortedAudits = [...scopedAudits].sort((a, b) => {
-    const aTime = new Date(a.createdAt).getTime();
-    const bTime = new Date(b.createdAt).getTime();
-    return bTime - aTime;
-  });
+  const sortAuditsDesc = (audits: readonly ComplianceAuditLogInput[]) =>
+    [...audits].sort((a, b) => {
+      const aTime = new Date(a.createdAt).getTime();
+      const bTime = new Date(b.createdAt).getTime();
+      return bTime - aTime;
+    });
+
+  const sortedAudits = sortAuditsDesc(scopedAudits);
+  const sortedHoldAudits = sortAuditsDesc(scopedHoldSnapshotAudits);
 
   const holdSnapshots: ComplianceHoldSnapshotItem[] = [];
   const snapshotsByMeeting = new Map<string, string[]>();
 
-  for (const audit of sortedAudits) {
+  for (const audit of sortedHoldAudits) {
     const isHoldAction =
       audit.action.startsWith("legal_hold") ||
       (audit.details &&
@@ -394,7 +399,7 @@ export function buildComplianceReport(
     });
 
   const deletions = {
-    total: scopedDeletions.length,
+    total: 0,
     pending: 0,
     inProgress: 0,
     completed: 0,
@@ -402,53 +407,57 @@ export function buildComplianceReport(
     failed: 0,
     cancelled: 0,
   };
-  for (const req of scopedDeletions) {
-    switch (req.status) {
+  for (const group of scopedDeletionCounts) {
+    const n = Math.max(0, Math.trunc(group.count));
+    deletions.total += n;
+    switch (group.status) {
       case "pending":
-        deletions.pending += 1;
+        deletions.pending += n;
         break;
       case "in_progress":
-        deletions.inProgress += 1;
+        deletions.inProgress += n;
         break;
       case "completed":
-        deletions.completed += 1;
+        deletions.completed += n;
         break;
       case "partial_failure":
-        deletions.partialFailure += 1;
+        deletions.partialFailure += n;
         break;
       case "failed":
-        deletions.failed += 1;
+        deletions.failed += n;
         break;
       case "cancelled":
-        deletions.cancelled += 1;
+        deletions.cancelled += n;
         break;
     }
   }
 
   const exportsSummary = {
-    total: scopedExports.length,
+    total: 0,
     pending: 0,
     processing: 0,
     completed: 0,
     failed: 0,
     cancelled: 0,
   };
-  for (const exp of scopedExports) {
-    switch (exp.status) {
+  for (const group of scopedExportCounts) {
+    const n = Math.max(0, Math.trunc(group.count));
+    exportsSummary.total += n;
+    switch (group.status) {
       case "pending":
-        exportsSummary.pending += 1;
+        exportsSummary.pending += n;
         break;
       case "processing":
-        exportsSummary.processing += 1;
+        exportsSummary.processing += n;
         break;
       case "completed":
-        exportsSummary.completed += 1;
+        exportsSummary.completed += n;
         break;
       case "failed":
-        exportsSummary.failed += 1;
+        exportsSummary.failed += n;
         break;
       case "cancelled":
-        exportsSummary.cancelled += 1;
+        exportsSummary.cancelled += n;
         break;
     }
   }
@@ -505,11 +514,16 @@ export function buildComplianceReport(
     updatedAt: toIsoString(input.policy.updatedAt),
   };
 
+  const auditEventsTotal = Math.max(
+    recentAuditEvents.length,
+    input.auditEventsTotal ?? sortedAudits.length
+  );
+
   const countsSummary: ComplianceReportPayload["counts"] = {
     heldMeetings: heldMeetings.length,
     deletions,
     exports: exportsSummary,
-    auditEventsTotal: sortedAudits.length,
+    auditEventsTotal,
     auditEventsIncluded: recentAuditEvents.length,
     holdReasonSnapshots: holdSnapshots.length,
   };
@@ -589,14 +603,17 @@ export function formatComplianceReportMarkdown(
     lines.push("No meetings are currently under legal hold.", "");
   } else {
     for (const meeting of report.heldMeetings) {
-      lines.push(`### ${meeting.meetingName} (\`${meeting.meetingId}\`)`, "");
-      lines.push(`- **Status:** ${meeting.status}`);
       lines.push(
-        `- **Current Hold Reason:** ${meeting.legalHoldReason ?? "None recorded"}`
+        `### ${escapeMarkdownInline(meeting.meetingName)} (\`${escapeMarkdownInline(meeting.meetingId)}\`)`,
+        ""
+      );
+      lines.push(`- **Status:** ${escapeMarkdownInline(meeting.status)}`);
+      lines.push(
+        `- **Current Hold Reason:** ${meeting.legalHoldReason ? escapeMarkdownInline(meeting.legalHoldReason) : "None recorded"}`
       );
       if (meeting.snapshottedReasons.length > 0) {
         lines.push(
-          `- **Snapshotted Hold Reasons:** ${meeting.snapshottedReasons.join(" | ")}`
+          `- **Snapshotted Hold Reasons:** ${meeting.snapshottedReasons.map(escapeMarkdownInline).join(" | ")}`
         );
       }
       lines.push(`- **Created At:** ${meeting.createdAt}`);
@@ -612,7 +629,9 @@ export function formatComplianceReportMarkdown(
     lines.push("No legal-hold snapshot events recorded.", "");
   } else {
     for (const snapshot of report.holdReasonSnapshots) {
-      const target = snapshot.meetingName ?? snapshot.meetingId ?? "Meeting";
+      const target = escapeMarkdownInline(
+        snapshot.meetingName ?? snapshot.meetingId ?? "Meeting"
+      );
       const holdLabel =
         snapshot.legalHold === null
           ? ""
@@ -620,9 +639,11 @@ export function formatComplianceReportMarkdown(
             ? " [HOLD ENABLED]"
             : " [HOLD RELEASED]";
       lines.push(
-        `- **${snapshot.recordedAt}** — \`${snapshot.action}\`${holdLabel} for ${target}: ` +
-          `holdReason=${snapshot.snapshottedReason ?? "None"}` +
-          (snapshot.releaseReason ? `; releaseReason=${snapshot.releaseReason}` : "")
+        `- **${snapshot.recordedAt}** — \`${escapeMarkdownInline(snapshot.action)}\`${holdLabel} for ${target}: ` +
+          `holdReason=${snapshot.snapshottedReason ? escapeMarkdownInline(snapshot.snapshottedReason) : "None"}` +
+          (snapshot.releaseReason
+            ? `; releaseReason=${escapeMarkdownInline(snapshot.releaseReason)}`
+            : "")
       );
     }
     lines.push("");
@@ -633,9 +654,11 @@ export function formatComplianceReportMarkdown(
     lines.push("No audit events recorded.", "");
   } else {
     for (const event of report.recentAuditEvents) {
-      const target = event.targetMeetingName ?? event.targetMeetingId ?? "N/A";
+      const target = escapeMarkdownInline(
+        event.targetMeetingName ?? event.targetMeetingId ?? "N/A"
+      );
       lines.push(
-        `- **${event.createdAt}** — \`${event.action}\` (${event.status}) — Target: ${target} — Hash (${event.hashSource}): \`${event.verificationHash}\``
+        `- **${event.createdAt}** — \`${escapeMarkdownInline(event.action)}\` (${escapeMarkdownInline(event.status)}) — Target: ${target} — Hash (${event.hashSource}): \`${event.verificationHash}\``
       );
     }
     lines.push("");

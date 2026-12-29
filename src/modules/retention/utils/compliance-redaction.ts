@@ -25,9 +25,43 @@ export function redactComplianceText(text: string): string {
     .replace(PREFIXED_SECRET_PATTERN, "[REDACTED_TOKEN]");
 }
 
+export const GENERIC_COMPLIANCE_EXPORT_ERROR =
+  "Unable to export compliance report right now. Please try again.";
+
+function isSafeClientError(error: unknown): error is {
+  message: string;
+  name?: unknown;
+  data?: { code?: unknown };
+} {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const candidate = error as {
+    message?: unknown;
+    name?: unknown;
+    data?: { code?: unknown };
+  };
+  if (typeof candidate.message !== "string" || !candidate.message.trim()) {
+    return false;
+  }
+  const code = candidate.data?.code;
+  if (typeof code === "string" && code !== "INTERNAL_SERVER_ERROR") {
+    return true;
+  }
+  return (
+    candidate.name === "TRPCClientError" &&
+    code !== "INTERNAL_SERVER_ERROR"
+  );
+}
+
+/**
+ * Format export errors for UI display: forwards redacted recognized client
+ * errors (e.g., validation/auth) while returning a generic message for
+ * unexpected internal errors so raw database/stack messages never surface.
+ */
 export function formatComplianceExportError(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) {
+  if (isSafeClientError(error)) {
     return redactComplianceText(error.message);
   }
-  return "Failed to export compliance report.";
+  return GENERIC_COMPLIANCE_EXPORT_ERROR;
 }
