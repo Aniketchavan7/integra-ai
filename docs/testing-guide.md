@@ -221,7 +221,7 @@ file that does not import the SDK client.
 ## 6. Checks that match CI
 
 `.github/workflows/ci.yml` runs two jobs on every pull request to `main`, on
-Node.js 20:
+Node.js 22.22.0:
 
 | CI job | Command | Blocks the PR? |
 |---|---|---|

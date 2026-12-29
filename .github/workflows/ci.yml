@@ -23,7 +23,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: "22.22.0"
           cache: npm
 
       - name: Test issue automation
@@ -35,8 +35,8 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
-      - name: Task model regression tests
-        run: node --import tsx --test src/modules/meetings/server/__tests__/task-logic.test.ts
+      - name: TypeScript unit tests
+        run: npm test
 
       - name: Lint
         run: npm run lint
@@ -70,7 +70,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: "22.22.0"
           cache: npm
 
       - name: Install dependencies
