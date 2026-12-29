@@ -15,6 +15,7 @@ import {
   uniqueIndex,
   check,
 } from "drizzle-orm/pg-core";
+import type { DeletionStepStates } from "@/modules/retention/types";
 
 export const user = pgTable("user", {
   id: text("id").primaryKey(),
@@ -114,6 +115,12 @@ export const meetings = pgTable("meetings", {
   summary: text("summary"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  legalHold: boolean("legal_hold").notNull().default(false),
+  legalHoldReason: text("legal_hold_reason"),
+  legalHoldSetAt: timestamp("legal_hold_set_at"),
+  transcriptPurgedAt: timestamp("transcript_purged_at"),
+  recordingPurgedAt: timestamp("recording_purged_at"),
+  redactedAt: timestamp("redacted_at"),
 });
 
 // One reusable window per meeting and Stream sender, including after a restart.
@@ -473,6 +480,361 @@ export const meetingRiskAlerts = pgTable(
     index("meeting_risk_alerts_user_ack_idx").on(
       table.userId,
       table.acknowledgedAt
+    ),
+  ]
+);
+
+export const retentionDeletionMode = pgEnum("retention_deletion_mode", [
+  "redact_assets",
+  "delete_meeting",
+]);
+
+export const deletionScope = pgEnum("deletion_scope", [
+  "transcript",
+  "recording",
+  "assets",
+  "meeting",
+]);
+
+export const deletionTrigger = pgEnum("deletion_trigger", [
+  "manual",
+  "retention_policy",
+]);
+
+export const deletionRequestStatus = pgEnum("deletion_request_status", [
+  "pending",
+  "in_progress",
+  "completed",
+  "partial_failure",
+  "failed",
+  "cancelled",
+]);
+
+export const meetingExportFormat = pgEnum("meeting_export_format", [
+  "json",
+  "markdown",
+]);
+
+export const meetingExportStatus = pgEnum("meeting_export_status", [
+  "pending",
+  "processing",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+export const retentionPolicies = pgTable(
+  "retention_policies",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    transcriptRetentionDays: integer("transcript_retention_days"),
+    recordingRetentionDays: integer("recording_retention_days"),
+    autoDeleteEnabled: boolean("auto_delete_enabled").notNull().default(false),
+    deletionMode: retentionDeletionMode("deletion_mode")
+      .notNull()
+      .default("redact_assets"),
+    requireExportBeforeDelete: boolean("require_export_before_delete")
+      .notNull()
+      .default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("retention_policies_user_idx").on(table.userId),
+    check(
+      "retention_policies_transcript_days_range",
+      sql`${table.transcriptRetentionDays} IS NULL OR (${table.transcriptRetentionDays} >= 1 AND ${table.transcriptRetentionDays} <= 3650)`
+    ),
+    check(
+      "retention_policies_recording_days_range",
+      sql`${table.recordingRetentionDays} IS NULL OR (${table.recordingRetentionDays} >= 1 AND ${table.recordingRetentionDays} <= 3650)`
+    ),
+  ]
+);
+
+export const meetingExportRequests = pgTable(
+  "meeting_export_requests",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id").notNull(),
+    targetMeetingName: text("target_meeting_name").notNull(),
+    format: meetingExportFormat("format").notNull().default("json"),
+    status: meetingExportStatus("status").notNull().default("pending"),
+    includeTranscript: boolean("include_transcript").notNull().default(true),
+    includeSummary: boolean("include_summary").notNull().default(true),
+    includeDecisions: boolean("include_decisions").notNull().default(true),
+    includeTasks: boolean("include_tasks").notNull().default(true),
+    includeRecordingUrl: boolean("include_recording_url")
+      .notNull()
+      .default(true),
+    errorMessage: text("error_message"),
+    completedAt: timestamp("completed_at"),
+    cancelledAt: timestamp("cancelled_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("meeting_export_requests_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+    index("meeting_export_requests_meeting_status_idx").on(
+      table.targetMeetingId,
+      table.status
+    ),
+  ]
+);
+
+export const meetingDeletionRequests = pgTable(
+  "meeting_deletion_requests",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id").notNull(),
+    targetMeetingName: text("target_meeting_name").notNull(),
+    scope: deletionScope("scope").notNull(),
+    trigger: deletionTrigger("trigger").notNull().default("manual"),
+    status: deletionRequestStatus("status").notNull().default("pending"),
+    idempotencyKey: text("idempotency_key").notNull(),
+    stepStates: jsonb("step_states").$type<DeletionStepStates>().notNull(),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    lastError: text("last_error"),
+    reason: text("reason"),
+    scheduledFor: timestamp("scheduled_for"),
+    cancelledAt: timestamp("cancelled_at"),
+    cancelledBy: text("cancelled_by").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    completedAt: timestamp("completed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("meeting_deletion_requests_idempotency_idx")
+      .on(table.idempotencyKey)
+      .where(sql`${table.status} <> 'cancelled'`),
+    uniqueIndex("meeting_deletion_requests_active_scope_idx")
+      .on(table.targetMeetingId, table.scope)
+      .where(sql`${table.status} IN ('pending', 'in_progress')`),
+    index("meeting_deletion_requests_user_status_idx").on(
+      table.userId,
+      table.status,
+      table.createdAt
+    ),
+    index("meeting_deletion_requests_meeting_status_idx").on(
+      table.targetMeetingId,
+      table.status
+    ),
+  ]
+);
+
+// Append-only audit log (enforced by DB trigger in 0007_retention_deletion.sql).
+// `userId` uses SET NULL so account deletion retains immutable audit records.
+export const meetingDeletionAudit = pgTable(
+  "meeting_deletion_audit",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    actorId: text("actor_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id"),
+    targetMeetingName: text("target_meeting_name"),
+    deletionRequestId: text("deletion_request_id").references(
+      () => meetingDeletionRequests.id,
+      { onDelete: "set null" }
+    ),
+    exportRequestId: text("export_request_id").references(
+      () => meetingExportRequests.id,
+      { onDelete: "set null" }
+    ),
+    action: text("action").notNull(),
+    status: text("status").notNull(),
+    details: jsonb("details").$type<Record<string, unknown>>(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("meeting_deletion_audit_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+    index("meeting_deletion_audit_request_idx").on(table.deletionRequestId),
+  ]
+);
+
+export const webhookDeliveryStatus = pgEnum("webhook_delivery_status", [
+  "pending",
+  "delivering",
+  "succeeded",
+  "retrying",
+  "failed",
+  "cancelled",
+]);
+
+export const webhookSubscriptions = pgTable(
+  "webhook_subscriptions",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    url: text("url").notNull(),
+    events: text("events").array().notNull(),
+    includeTranscript: boolean("include_transcript").notNull().default(false),
+    active: boolean("active").notNull().default(true),
+    deletedAt: timestamp("deleted_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("webhook_subscriptions_user_active_idx").on(
+      table.userId,
+      table.deletedAt,
+      table.active
+    ),
+  ]
+);
+
+export const webhookSubscriptionSecrets = pgTable(
+  "webhook_subscription_secrets",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references(() => webhookSubscriptions.id, { onDelete: "cascade" }),
+    secretPrefix: text("secret_prefix").notNull(),
+    secretEncrypted: text("secret_encrypted").notNull(),
+    version: integer("version").notNull().default(1),
+    isActive: boolean("is_active").notNull().default(true),
+    revokedAt: timestamp("revoked_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("webhook_subscription_secrets_sub_active_idx").on(
+      table.subscriptionId,
+      table.isActive
+    ),
+    uniqueIndex("webhook_subscription_secrets_one_active_idx")
+      .on(table.subscriptionId)
+      .where(sql`${table.isActive} = true`),
+  ]
+);
+
+// Audit trail for recording/transcript access attempts (issue #219).
+// `meetingId` uses SET NULL so audit entries survive meeting deletion, while
+// `targetMeetingId` retains the requested meeting identifier. Signed URLs and
+// raw tokens are never stored here.
+
+export const outboundWebhookEvents = pgTable(
+  "outbound_webhook_events",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    eventType: text("event_type").notNull(),
+    resourceType: text("resource_type").notNull(),
+    resourceId: text("resource_id").notNull(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("outbound_webhook_events_user_idempotency_idx").on(
+      table.userId,
+      table.idempotencyKey
+    ),
+    index("outbound_webhook_events_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+  ]
+);
+
+export const webhookDeliveries = pgTable(
+  "webhook_deliveries",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references(() => webhookSubscriptions.id, { onDelete: "cascade" }),
+    secretId: text("secret_id").references(() => webhookSubscriptionSecrets.id, {
+      onDelete: "set null",
+    }),
+    eventId: text("event_id")
+      .notNull()
+      .references(() => outboundWebhookEvents.id, { onDelete: "cascade" }),
+    idempotencyKey: text("idempotency_key").notNull(),
+    status: webhookDeliveryStatus("status").notNull().default("pending"),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    nextRetryAt: timestamp("next_retry_at"),
+    lockedAt: timestamp("locked_at"),
+    lastAttemptAt: timestamp("last_attempt_at"),
+    deliveredAt: timestamp("delivered_at"),
+    responseStatus: integer("response_status"),
+    responseBodyPreview: text("response_body_preview"),
+    errorMessage: text("error_message"),
+    requestDurationMs: integer("request_duration_ms"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("webhook_deliveries_sub_event_idx").on(
+      table.subscriptionId,
+      table.eventId
+    ),
+    uniqueIndex("webhook_deliveries_idempotency_idx").on(table.idempotencyKey),
+    index("webhook_deliveries_user_created_idx").on(
+      table.userId,
+      table.createdAt
+    ),
+    index("webhook_deliveries_status_retry_idx").on(
+      table.status,
+      table.nextRetryAt
+    ),
+    index("webhook_deliveries_status_locked_idx").on(
+      table.status,
+      table.lockedAt
     ),
   ]
 );

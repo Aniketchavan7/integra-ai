@@ -1,4 +1,5 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, gt, inArray } from "drizzle-orm";
+import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
 import { openaiModels } from "@/lib/openai-models";
@@ -10,11 +11,29 @@ import {
   meetingRiskAlerts,
   meetingRisks,
   meetings,
+  retentionPolicies,
   riskAlertPreferences,
   user,
 } from "@/db/schema";
 import { inngest } from "@/inngest/client";
 import { toSummaryStepError } from "@/inngest/summary-step-error";
+import {
+  dispatchRetentionPolicySweeps,
+  executeDeletionRequest,
+  runRetentionSweepForPolicy,
+} from "@/modules/retention/server/deletion-executor";
+import { createDrizzleDeletionStore } from "@/modules/retention/server/drizzle-store";
+import { createStreamAssetDeleter } from "@/modules/retention/server/stream-assets";
+import {
+  executeWebhookDelivery,
+  recoverStaleWebhookDeliveries,
+} from "@/modules/webhooks/server/delivery";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
+import { toPublicMeetingFailureReason } from "@/modules/webhooks/server/payload";
+import {
+  drizzleWebhookStore,
+  enqueueWebhookDeliveries,
+} from "@/modules/webhooks/server/production-store";
 
 import {
   fetchTranscriptText,
@@ -65,9 +84,10 @@ export const meetingsProcessing = inngest.createFunction(
       console.error("Meeting summary generation failed", {
         meetingId: event.data.event.data.meetingId,
         error: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
       });
 
-      await db
+      const [failedMeeting] = await db
         .update(meetings)
         .set({ status: "cancelled", summary: SUMMARY_FAILURE_MESSAGE })
         .where(
@@ -75,7 +95,17 @@ export const meetingsProcessing = inngest.createFunction(
             eq(meetings.id, event.data.event.data.meetingId),
             eq(meetings.status, "processing")
           )
-        );
+        )
+        .returning();
+
+      if (failedMeeting) {
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.failed",
+          meeting: failedMeeting,
+          idempotencyKey: `meeting.failed:${failedMeeting.id}:${event.data.event.id ?? "failure"}`,
+          failureReason: toPublicMeetingFailureReason(error),
+        });
+      }
     },
   },
   { event: "meetings/processing" },
@@ -177,8 +207,8 @@ export const meetingsProcessing = inngest.createFunction(
     );
 
     const summaryText = (output[0] as TextMessage).content as string;
-    await step.run("save-summary", async () => {
-      await db
+    const completedMeeting = await step.run("save-summary", async () => {
+      const [updated] = await db
         .update(meetings)
         .set({
           summary: summaryText,
@@ -189,8 +219,20 @@ export const meetingsProcessing = inngest.createFunction(
             eq(meetings.id, event.data.meetingId),
             eq(meetings.status, "processing")
           )
-        );
+        )
+        .returning();
+      return updated ?? null;
     });
+
+    if (completedMeeting) {
+      await step.run("emit-meeting-completed-webhook", async () => {
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.completed",
+          meeting: completedMeeting,
+          idempotencyKey: `meeting.completed:${completedMeeting.id}:${event.id ?? "run"}`,
+        });
+      });
+    }
 
     // Decision register extraction runs only after the markdown summary is
     // saved, and every failure inside it is contained, so an AI or storage
@@ -448,3 +490,207 @@ const decisionExtractorInstructions = `
         - Do not repeat the same decision or question twice.
         - Return {"items":[]} when the transcript contains no decisions or unresolved questions.
     `.trim();
+
+export const meetingsDeletionProcessor = inngest.createFunction(
+  {
+    id: "meetings/deletion",
+    retries: 3,
+  },
+  { event: "meetings/deletion.requested" },
+  async ({ event, step }) => {
+    const { requestId, userId, scheduledFor } = event.data as {
+      requestId: string;
+      userId: string;
+      scheduledFor?: string | null;
+    };
+
+    if (scheduledFor) {
+      const targetTime = new Date(scheduledFor);
+      if (Number.isFinite(targetTime.getTime()) && targetTime.getTime() > Date.now()) {
+        await step.sleepUntil("wait-until-scheduled", targetTime);
+      }
+    }
+
+    return step.run("execute-deletion", async () => {
+      const store = createDrizzleDeletionStore();
+      const existing = await store.getDeletionRequest(requestId, userId);
+
+      if (
+        !existing ||
+        existing.status === "cancelled" ||
+        existing.status === "completed"
+      ) {
+        return {
+          status: existing?.status ?? "not_found",
+          skipped: true,
+        };
+      }
+
+      const result = await executeDeletionRequest(
+        {
+          store,
+          provider: createStreamAssetDeleter(),
+        },
+        {
+          requestId,
+          userId,
+          actorId: null,
+        }
+      );
+
+      if (result.request?.status === "failed") {
+        if (result.request.lastError?.toLowerCase().includes("legal hold")) {
+          throw new NonRetriableError(result.request.lastError);
+        }
+        throw new Error(
+          result.request.lastError ?? "Meeting deletion failed"
+        );
+      }
+
+      if (result.request?.status === "partial_failure") {
+        throw new Error(
+          result.request.lastError ??
+            "Meeting deletion encountered a partial provider failure"
+        );
+      }
+
+      return {
+        status: result.request?.status ?? "unknown",
+        claimed: result.claimed,
+      };
+    });
+  }
+);
+
+const POLICY_SWEEP_PAGE_SIZE = 100;
+const POLICY_EVENT_FANOUT_CHUNK_SIZE = 50;
+
+export const meetingsRetentionSweep = inngest.createFunction(
+  {
+    id: "meetings/retention-sweep",
+    retries: 1,
+  },
+  { cron: "0 2 * * *" },
+  async ({ step }) => {
+    let batchIndex = 0;
+    return dispatchRetentionPolicySweeps({
+      pageSize: POLICY_SWEEP_PAGE_SIZE,
+      fanoutChunkSize: POLICY_EVENT_FANOUT_CHUNK_SIZE,
+      loadPolicyBatch: async (cursorId, limit) => {
+        const currentBatch = batchIndex++;
+        const rows: Array<{ id: string; userId: string }> = await step.run(
+          `load-active-policies-${currentBatch}`,
+          async () => {
+            return db
+              .select({
+                id: retentionPolicies.id,
+                userId: retentionPolicies.userId,
+              })
+              .from(retentionPolicies)
+              .where(
+                and(
+                  eq(retentionPolicies.autoDeleteEnabled, true),
+                  cursorId ? gt(retentionPolicies.id, cursorId) : undefined
+                )
+              )
+              .orderBy(asc(retentionPolicies.id))
+              .limit(limit);
+          }
+        );
+        return rows;
+      },
+      sendEvents: async (stepId, events) => {
+        await step.sendEvent(stepId, events);
+      },
+    });
+  }
+);
+
+export const meetingsRetentionUserSweep = inngest.createFunction(
+  {
+    id: "meetings/retention-user-sweep",
+    retries: 1,
+  },
+  { event: "meetings/retention.user-sweep" },
+  async ({ event, step }) => {
+    const { userId } = event.data as { userId: string };
+
+    if (!userId) {
+      throw new NonRetriableError("Missing userId for retention user sweep");
+    }
+
+    const policy = await step.run("load-user-policy", async () => {
+      const [row] = await db
+        .select()
+        .from(retentionPolicies)
+        .where(
+          and(
+            eq(retentionPolicies.userId, userId),
+            eq(retentionPolicies.autoDeleteEnabled, true)
+          )
+        );
+      return row ?? null;
+    });
+
+    if (!policy) {
+      return { userId, skipped: true };
+    }
+
+    return step.run("execute-user-sweep", async () => {
+      return runRetentionSweepForPolicy(
+        {
+          store: createDrizzleDeletionStore(),
+          provider: createStreamAssetDeleter(),
+        },
+        policy
+      );
+    });
+  }
+);
+
+export const deliverWebhook = inngest.createFunction(
+  {
+    id: "webhooks/deliver",
+    retries: 4,
+  },
+  { event: "webhooks/deliver" },
+  async ({ event }) => {
+    const deliveryId = event.data?.deliveryId;
+    if (typeof deliveryId !== "string" || !deliveryId) {
+      throw new NonRetriableError("Missing deliveryId");
+    }
+
+    const result = await executeWebhookDelivery(
+      { store: drizzleWebhookStore },
+      deliveryId
+    );
+
+    if (result.action === "retry") {
+      throw new RetryAfterError(result.errorMessage, result.delayMs);
+    }
+
+    if (result.action === "failed") {
+      throw new NonRetriableError(result.errorMessage);
+    }
+
+    return result;
+  }
+);
+
+export const recoverStaleWebhooks = inngest.createFunction(
+  {
+    id: "webhooks/recover-stale",
+  },
+  { cron: "*/5 * * * *" },
+  async () => {
+    return recoverStaleWebhookDeliveries({
+      store: drizzleWebhookStore,
+      enqueueDeliveries: enqueueWebhookDeliveries,
+      onError: (error) => {
+        console.error("Failed to recover stale webhook deliveries", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
+  }
+);

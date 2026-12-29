@@ -21,6 +21,7 @@ import {
   webhookEvents,
 } from "@/db/schema";
 import { reserveAskAiReply } from "@/modules/meetings/server/ask-ai-rate-limit";
+import { applyRetentionGuardedMediaWebhook } from "@/modules/retention/server/webhook-guard";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
 import { openaiModels } from "@/lib/openai-models";
 import { streamVideo } from "@/lib/stream-video";
@@ -36,6 +37,7 @@ import {
 } from "@/modules/meetings/server/media-access";
 import { buildMeetingAgentInstructions } from "@/modules/meetings/utils/build-meeting-agent-instructions";
 import { verifyWebhookApiKey } from "@/lib/webhook-auth";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
 
 const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
 // Keep transcript evidence conservative; roughly 3,000 tokens at typical English density.
@@ -177,6 +179,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     if (!existingMeeting) {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
     }
+    if (existingMeeting.redactedAt) {
+      return NextResponse.json({
+        status: "skipped",
+        reason: "meeting_redacted",
+      });
+    }
     if (!existingMeeting.agentId) {
       return NextResponse.json({ skipped: true });
     }
@@ -217,6 +225,16 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
           existingMeeting.agenda
         ),
         voice: existingAgent.voice || "alloy",
+      });
+
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.started",
+        meeting: {
+          ...existingMeeting,
+          status: "active",
+          startedAt,
+        },
+        idempotencyKey: `meeting.started:${existingMeeting.id}:${eventId}`,
       });
     } catch (error) {
       // Restore eligibility for a retry unless the meeting has already moved on.
@@ -266,13 +284,22 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    await db
+    const [endedMeeting] = await db
       .update(meetings)
       .set({
         status: "processing",
         endedAt: new Date(),
       })
-      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")));
+      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")))
+      .returning();
+
+    if (endedMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.ended",
+        meeting: endedMeeting,
+        idempotencyKey: `meeting.ended:${endedMeeting.id}:${eventId}`,
+      });
+    }
   } else if (eventType === "call.transcription_ready") {
     const event = payload as CallTranscriptionReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -291,16 +318,21 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     }
     const transcriptUrl = validatedTranscript.url;
 
-    const [updatedMeeting] = await db
-      .update(meetings)
-      .set({
-        transcriptUrl,
-      })
-      .where(eq(meetings.id, meetingId))
-      .returning();
+    const guardResult = await applyRetentionGuardedMediaWebhook({
+      meetingId,
+      asset: "transcript",
+      url: transcriptUrl,
+    });
 
-    if (!updatedMeeting) {
+    if (guardResult.status === "not_found") {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+    }
+
+    if (guardResult.status === "skipped") {
+      return NextResponse.json({
+        status: "skipped",
+        reason: guardResult.reason,
+      });
     }
 
     await runEffect("summary", () =>
@@ -308,11 +340,23 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         id: eventId,
         name: "meetings/processing",
         data: {
-          meetingId: updatedMeeting.id,
+          meetingId: guardResult.meetingId,
           transcriptUrl,
         },
       })
     );
+
+    const [webhookMeeting] = await db
+      .select()
+      .from(meetings)
+      .where(eq(meetings.id, guardResult.meetingId));
+    if (webhookMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.transcription_ready",
+        meeting: webhookMeeting,
+        idempotencyKey: `meeting.transcription_ready:${webhookMeeting.id}:${eventId}`,
+      });
+    }
   } else if (eventType === "call.recording_ready") {
     const event = payload as CallRecordingReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -331,16 +375,33 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     }
     const recordingUrl = validatedRecording.url;
 
-    const [updatedMeeting] = await db
-      .update(meetings)
-      .set({
-        recordingUrl,
-      })
-      .where(eq(meetings.id, meetingId))
-      .returning();
+    const guardResult = await applyRetentionGuardedMediaWebhook({
+      meetingId,
+      asset: "recording",
+      url: recordingUrl,
+    });
 
-    if (!updatedMeeting) {
+    if (guardResult.status === "not_found") {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+    }
+
+    if (guardResult.status === "skipped") {
+      return NextResponse.json({
+        status: "skipped",
+        reason: guardResult.reason,
+      });
+    }
+
+    const [webhookMeeting] = await db
+      .select()
+      .from(meetings)
+      .where(eq(meetings.id, guardResult.meetingId));
+    if (webhookMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.recording_ready",
+        meeting: webhookMeeting,
+        idempotencyKey: `meeting.recording_ready:${webhookMeeting.id}:${eventId}`,
+      });
     }
   } else if (eventType === "message.new") {
     const event = payload as MessageNewEvent;
@@ -363,6 +424,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
 
     if (!existingMeeting) {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+    }
+    if (existingMeeting.redactedAt) {
+      return NextResponse.json({
+        status: "skipped",
+        reason: "meeting_redacted",
+      });
     }
     if (!existingMeeting.agentId) {
       return NextResponse.json({ skipped: true });
