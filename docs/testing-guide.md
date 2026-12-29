@@ -4,9 +4,8 @@ This guide describes the test tools and tests currently present in Integra.AI,
 then gives contributors a practical way to choose a test tier for meeting
 flows. Test and CI claims below are based on the repository's current files:
 `package.json`, the `src/**/__tests__` files, and `.github/workflows/ci.yml`.
-The unit-test inventory below contains 17 TypeScript test files under `src/**/__tests__`;
-the repository also has a separate JavaScript issue-automation test at
-`.github/scripts/issue-claims.test.js`.
+The TypeScript unit-test inventory below contains 17 test files under
+`src/**/__tests__`; it is not the complete Node test suite.
 
 ## 1. Test tiers
 
@@ -67,20 +66,20 @@ Current TypeScript test files and their scope:
 | `src/modules/meetings/utils/__tests__/generate-ics.test.ts` | ICS calendar export generation and escaping |
 | `src/modules/meetings/utils/__tests__/meeting-schedule.test.ts` | Meeting schedule and recurrence/date behavior |
 
-The 17-file unit-test inventory is:
-the 10 existing TypeScript test files listed above plus the 7 test files listed
-here. The separate `.github/scripts/issue-claims.test.js` file is issue-automation
-coverage and is run by CI's JavaScript test command, not by the TypeScript
-unit-test list.
+The table above lists the 17 TypeScript `.test.ts` files only. Other Node test
+files are `delete-agent.postgres.test.mjs`, `meeting-create.test.mjs`, and
+`.github/scripts/issue-claims.test.js`. The issue-automation test is run by CI's
+JavaScript test command, not by the TypeScript test command.
 
 `tsx` strips TypeScript types but does not type-check. `npm run build` invokes
 the Next.js build, which also performs type checking.
 
 ## 3. Existing test commands
 
-`package.json` does not define a `test` script. The repository's TypeScript
-tests are invoked directly through `tsx` and Node's test runner. Install
-dependencies as described in
+`package.json` does not define a general `test` script; it does define the
+focused `test:call-duration` script. The repository's TypeScript tests are
+invoked directly through `tsx` and Node's test runner. Install dependencies as
+described in
 [CONTRIBUTING.md](../CONTRIBUTING.md#2-install-dependencies):
 
 ```bash
@@ -129,7 +128,7 @@ Filter a file's tests by test name:
 npx tsx --test --test-name-pattern="dispatches once" src/modules/meetings/server/__tests__/webhook-events.test.ts
 ```
 
-The repository has no npm test script to discover tests automatically. An
+There is no general `npm test` script to discover test files automatically. An
 explicit file list is portable across the Node.js versions used by the
 repository. The Node test runner's quoted glob pattern
 (`npx tsx --test "src/**/__tests__/*.test.ts"`) is another option with a
