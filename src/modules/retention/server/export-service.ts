@@ -1,3 +1,8 @@
+import {
+  evaluateMediaAccess,
+  type MeetingMediaPolicy,
+} from "@/modules/meetings/server/media-access";
+
 import type {
   ExportFormat,
   ExportStatus,
@@ -27,6 +32,7 @@ export interface ExportRequestRecord {
 
 export interface ExportSourceMeeting {
   id: string;
+  userId?: string;
   name: string;
   status: string;
   agenda: string | null;
@@ -37,6 +43,11 @@ export interface ExportSourceMeeting {
   legalHoldReason: string | null;
   transcriptUrl: string | null;
   recordingUrl: string | null;
+  hasTranscript?: boolean;
+  hasRecording?: boolean;
+  transcriptPurgedAt?: Date | null;
+  recordingPurgedAt?: Date | null;
+  redactedAt?: Date | null;
   summary: string | null;
   createdAt: Date;
 }
@@ -69,12 +80,16 @@ export interface ExportServiceDeps {
     userId: string
   ): Promise<{
     meeting: ExportSourceMeeting;
+    mediaPolicy?: Partial<MeetingMediaPolicy> | null;
     decisions: MeetingExportPayload["decisions"];
     tasks: MeetingExportPayload["tasks"];
   } | null>;
   fetchTranscript(
     transcriptUrl: string
   ): Promise<MeetingExportPayload["transcript"]>;
+  resolveRecordingUrl?: (
+    meeting: ExportSourceMeeting
+  ) => Promise<string | null> | string | null;
   appendAudit(entry: {
     userId: string;
     actorId: string;
@@ -153,14 +168,58 @@ export async function createAndExecuteMeetingExport(
   });
 
   try {
+    const isRedacted = Boolean(source.meeting.redactedAt);
+    const hasTranscript =
+      !isRedacted &&
+      !source.meeting.transcriptPurgedAt &&
+      Boolean(
+        source.meeting.hasTranscript ?? source.meeting.transcriptUrl?.trim()
+      );
+    const hasRecording =
+      !isRedacted &&
+      !source.meeting.recordingPurgedAt &&
+      Boolean(
+        source.meeting.hasRecording ?? source.meeting.recordingUrl?.trim()
+      );
+
+    const accessTarget = {
+      id: source.meeting.id,
+      userId: source.meeting.userId ?? input.userId,
+      transcriptUrl: hasTranscript ? source.meeting.transcriptUrl : null,
+      recordingUrl: hasRecording ? source.meeting.recordingUrl : null,
+    };
+
     let transcript: MeetingExportPayload["transcript"] = null;
-    if (input.includeTranscript && source.meeting.transcriptUrl) {
-      transcript = await deps.fetchTranscript(source.meeting.transcriptUrl);
+    if (input.includeTranscript && hasTranscript) {
+      const transcriptAccess = evaluateMediaAccess({
+        actorUserId: input.userId,
+        meeting: accessTarget,
+        policy: source.mediaPolicy ?? null,
+        asset: "transcript",
+      });
+      if (transcriptAccess.allowed) {
+        transcript = await deps.fetchTranscript(transcriptAccess.providerUrl);
+      }
+    }
+
+    let recordingUrl: string | null = null;
+    if (input.includeRecordingUrl && hasRecording) {
+      const recordingAccess = evaluateMediaAccess({
+        actorUserId: input.userId,
+        meeting: accessTarget,
+        policy: source.mediaPolicy ?? null,
+        asset: "recording",
+      });
+      if (recordingAccess.allowed && deps.resolveRecordingUrl) {
+        recordingUrl = await deps.resolveRecordingUrl(source.meeting);
+      }
     }
 
     const payload: MeetingExportPayload = {
       exportedAt: now.toISOString(),
       format: input.format,
+      hasRecording,
+      hasTranscript,
       meeting: {
         id: source.meeting.id,
         name: source.meeting.name,
@@ -173,10 +232,8 @@ export async function createAndExecuteMeetingExport(
         legalHoldReason: source.meeting.legalHoldReason,
         createdAt: source.meeting.createdAt.toISOString(),
       },
-      summary: input.includeSummary ? source.meeting.summary : null,
-      recordingUrl: input.includeRecordingUrl
-        ? source.meeting.recordingUrl
-        : null,
+      summary: input.includeSummary && !isRedacted ? source.meeting.summary : null,
+      recordingUrl,
       transcript,
       decisions: input.includeDecisions ? source.decisions : [],
       tasks: input.includeTasks ? source.tasks : [],

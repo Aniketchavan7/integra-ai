@@ -8,6 +8,7 @@ import type {
 } from "../../types";
 import {
   cancelDeletionRequest,
+  dispatchRetentionPolicySweeps,
   executeDeletionRequest,
   runRetentionSweepForPolicy,
   type AuditLogInput,
@@ -91,7 +92,21 @@ function createTestHarness(initialNow = new Date("2026-12-28T00:00:00.000Z")): I
     },
     async createOrFindRetentionRequest(input) {
       for (const req of requests.values()) {
-        if (req.idempotencyKey === input.idempotencyKey) {
+        if (
+          req.idempotencyKey === input.idempotencyKey &&
+          req.userId === input.userId &&
+          req.status !== "cancelled"
+        ) {
+          return { created: false, request: structuredClone(req) };
+        }
+      }
+      for (const req of requests.values()) {
+        if (
+          req.userId === input.userId &&
+          req.targetMeetingId === input.meetingId &&
+          req.scope === input.scope &&
+          (req.status === "pending" || req.status === "in_progress")
+        ) {
           return { created: false, request: structuredClone(req) };
         }
       }
@@ -124,14 +139,28 @@ function createTestHarness(initialNow = new Date("2026-12-28T00:00:00.000Z")): I
       const m = meetings.get(meetingId);
       return m && m.userId === userId ? structuredClone(m) : null;
     },
-    async listCandidateMeetingsForUser(userId) {
-      return [...meetings.values()]
+    async listCandidateMeetingsForUser(userId, options) {
+      const limit = options?.limit ?? 100;
+      const cursor = options?.cursor ?? null;
+      const sorted = [...meetings.values()]
         .filter(
           (m) =>
             m.userId === userId &&
             (m.status === "completed" || m.status === "cancelled")
         )
-        .map((m) => structuredClone(m));
+        .sort((a, b) => {
+          const diff = b.createdAt.getTime() - a.createdAt.getTime();
+          if (diff !== 0) return diff;
+          return b.id.localeCompare(a.id);
+        })
+        .filter((m) => {
+          if (!cursor) return true;
+          const time = m.createdAt.getTime();
+          const cTime = cursor.createdAt.getTime();
+          return time < cTime || (time === cTime && m.id < cursor.id);
+        })
+        .slice(0, limit);
+      return sorted.map((m) => structuredClone(m));
     },
     async redactMeetingAssets(
       meetingId,
@@ -139,19 +168,22 @@ function createTestHarness(initialNow = new Date("2026-12-28T00:00:00.000Z")): I
       patch: MeetingAssetRedactionPatch
     ) {
       const m = meetings.get(meetingId);
-      if (!m || m.userId !== userId) return;
+      if (!m || m.userId !== userId || m.legalHold) return false;
       if ("transcriptUrl" in patch) m.transcriptUrl = null;
       if ("recordingUrl" in patch) m.recordingUrl = null;
       if ("summary" in patch) m.summary = null;
       if (patch.transcriptPurgedAt) m.transcriptPurgedAt = patch.transcriptPurgedAt;
       if (patch.recordingPurgedAt) m.recordingPurgedAt = patch.recordingPurgedAt;
       if (patch.redactedAt) m.redactedAt = patch.redactedAt;
+      return true;
     },
     async deleteMeetingRow(meetingId, userId) {
       const m = meetings.get(meetingId);
-      if (m && m.userId === userId) {
+      if (m && m.userId === userId && !m.legalHold) {
         meetings.delete(meetingId);
+        return true;
       }
+      return false;
     },
     async appendAuditLog(entry) {
       audits.push(entry);
@@ -672,5 +704,311 @@ describe("retention sweep execution & idempotency", () => {
     assert.equal(secondSweep.purged, 0);
     assert.equal(secondSweep.skippedLegalHold, 1);
     assert.deepEqual(harness.providerCalls, []);
+  });
+
+  it("allows future sweeps to schedule a new request after a retention_policy request is cancelled", async () => {
+    const now = new Date("2026-12-28T00:00:00.000Z");
+    const harness = createTestHarness(now);
+
+    harness.meetings.set("mtg-expired", {
+      id: "mtg-expired",
+      userId: "user-1",
+      name: "Expired Meeting",
+      status: "completed",
+      legalHold: false,
+      endedAt: new Date("2026-10-01T00:00:00.000Z"),
+      createdAt: new Date("2026-10-01T00:00:00.000Z"),
+      transcriptUrl: "https://stream/t1.jsonl",
+      recordingUrl: null,
+      summary: "Summary",
+      transcriptPurgedAt: null,
+      recordingPurgedAt: null,
+      redactedAt: null,
+    });
+
+    const initial = await harness.store.createOrFindRetentionRequest({
+      userId: "user-1",
+      meetingId: "mtg-expired",
+      meetingName: "Expired Meeting",
+      scope: "transcript",
+      idempotencyKey: "retention:user-1:mtg-expired:transcript",
+      stepStates: createInitialStepStates("transcript"),
+      reason: "Automatic retention policy",
+    });
+    assert.equal(initial.created, true);
+
+    const cancelled = await cancelDeletionRequest(
+      { store: harness.store, now: () => now },
+      { requestId: initial.request.id, userId: "user-1", actorId: "user-1" }
+    );
+    assert.equal(cancelled.cancelled, true);
+
+    const policy: RetentionPolicyConfig = {
+      userId: "user-1",
+      transcriptRetentionDays: 30,
+      recordingRetentionDays: null,
+      autoDeleteEnabled: true,
+      deletionMode: "redact_assets",
+      requireExportBeforeDelete: false,
+    };
+
+    const provider: StreamAssetDeleter = {
+      async deleteTranscriptions(id) {
+        harness.providerCalls.push(`transcript:${id}`);
+        return { deletedCount: 1 };
+      },
+      async deleteRecordings() {
+        return { deletedCount: 0 };
+      },
+      async deleteChatChannel() {
+        return { deleted: false };
+      },
+      async deleteCall() {
+        return { deleted: false };
+      },
+    };
+
+    const sweep = await runRetentionSweepForPolicy(
+      { store: harness.store, provider, now: () => now },
+      policy
+    );
+
+    assert.equal(sweep.purged, 1);
+    assert.deepEqual(harness.providerCalls, ["transcript:mtg-expired"]);
+    assert.equal(harness.meetings.get("mtg-expired")?.transcriptUrl, null);
+    assert.equal(harness.requests.size, 2);
+  });
+
+  it("aborts cleanly without modifying DB when legalHold is enabled mid-deletion (TOCTOU)", async () => {
+    const now = new Date("2026-12-28T00:00:00.000Z");
+    const harness = createTestHarness(now);
+
+    harness.meetings.set("mtg-race", {
+      id: "mtg-race",
+      userId: "user-1",
+      name: "TOCTOU Race Meeting",
+      status: "completed",
+      legalHold: false,
+      endedAt: new Date("2026-11-01T00:00:00.000Z"),
+      createdAt: new Date("2026-11-01T00:00:00.000Z"),
+      transcriptUrl: "https://stream/t.jsonl",
+      recordingUrl: "https://stream/r.mp4",
+      summary: "Summary",
+      transcriptPurgedAt: null,
+      recordingPurgedAt: null,
+      redactedAt: null,
+    });
+    addManualRequest(harness, { id: "race-1", meetingId: "mtg-race", scope: "meeting" });
+
+    const provider: StreamAssetDeleter = {
+      async deleteTranscriptions() {
+        // Simulate admin enabling legal hold concurrently while Stream deletions run.
+        harness.meetings.get("mtg-race")!.legalHold = true;
+        return { deletedCount: 1 };
+      },
+      async deleteRecordings() {
+        return { deletedCount: 1 };
+      },
+      async deleteChatChannel() {
+        return { deleted: true };
+      },
+      async deleteCall() {
+        return { deleted: true };
+      },
+    };
+
+    const res = await executeDeletionRequest(
+      { store: harness.store, provider, now: () => now },
+      { requestId: "race-1", userId: "user-1", actorId: "user-1" }
+    );
+
+    assert.equal(res.claimed, true);
+    assert.equal(res.request?.status, "partial_failure");
+    assert.equal(res.request?.stepStates.database.status, "failed");
+    assert.match(res.request?.lastError ?? "", /legal hold/i);
+    assert.equal(harness.meetings.has("mtg-race"), true);
+
+    const holdAudit = harness.audits.find(
+      (a) => a.action === "deletion_blocked_legal_hold"
+    );
+    assert.ok(holdAudit);
+    assert.equal(holdAudit.details?.concurrentLegalHold, true);
+    assert.deepEqual(holdAudit.details?.partialExternalDeletion, [
+      "stream_transcription",
+      "stream_recording",
+      "stream_chat",
+      "stream_call",
+    ]);
+  });
+
+  it("handles atomic DB legalHold=false returning 0 rows when hold is placed right at write time", async () => {
+    const now = new Date("2026-12-28T00:00:00.000Z");
+    const harness = createTestHarness(now);
+
+    harness.meetings.set("mtg-atomic", {
+      id: "mtg-atomic",
+      userId: "user-1",
+      name: "Atomic Race Meeting",
+      status: "completed",
+      legalHold: false,
+      endedAt: new Date("2026-11-01T00:00:00.000Z"),
+      createdAt: new Date("2026-11-01T00:00:00.000Z"),
+      transcriptUrl: "https://stream/t.jsonl",
+      recordingUrl: null,
+      summary: "Summary",
+      transcriptPurgedAt: null,
+      recordingPurgedAt: null,
+      redactedAt: null,
+    });
+    addManualRequest(harness, {
+      id: "atomic-1",
+      meetingId: "mtg-atomic",
+      scope: "transcript",
+    });
+
+    let getCount = 0;
+    const racingStore: RetentionDeletionStore = {
+      ...harness.store,
+      async getMeetingForDeletion(meetingId, userId) {
+        getCount += 1;
+        // First two checks see legalHold=false; post-write check sees legalHold=true.
+        if (getCount >= 3) {
+          harness.meetings.get(meetingId)!.legalHold = true;
+        }
+        return harness.store.getMeetingForDeletion(meetingId, userId);
+      },
+      async redactMeetingAssets() {
+        // Simulate 0 rows updated by `WHERE legal_hold = false`.
+        return false;
+      },
+    };
+
+    const provider: StreamAssetDeleter = {
+      async deleteTranscriptions() {
+        return { deletedCount: 1 };
+      },
+      async deleteRecordings() {
+        return { deletedCount: 0 };
+      },
+      async deleteChatChannel() {
+        return { deleted: false };
+      },
+      async deleteCall() {
+        return { deleted: false };
+      },
+    };
+
+    const res = await executeDeletionRequest(
+      { store: racingStore, provider, now: () => now },
+      { requestId: "atomic-1", userId: "user-1", actorId: "user-1" }
+    );
+
+    assert.equal(res.request?.status, "partial_failure");
+    assert.equal(res.request?.stepStates.database.status, "failed");
+    assert.ok(
+      harness.audits.some(
+        (a) =>
+          a.action === "deletion_blocked_legal_hold" &&
+          a.details?.concurrentLegalHold === true
+      )
+    );
+  });
+
+  it("paginates candidate meetings with cursor batching and fans out per-user sweeps", async () => {
+    const now = new Date("2026-12-28T00:00:00.000Z");
+    const harness = createTestHarness(now);
+
+    for (let i = 1; i <= 5; i += 1) {
+      harness.meetings.set(`mtg-${i}`, {
+        id: `mtg-${i}`,
+        userId: "user-1",
+        name: `Meeting ${i}`,
+        status: "completed",
+        legalHold: false,
+        endedAt: new Date("2026-11-01T00:00:00.000Z"),
+        createdAt: new Date(`2026-11-0${i}T00:00:00.000Z`),
+        transcriptUrl: `https://stream/t-${i}.jsonl`,
+        recordingUrl: null,
+        summary: "Summary",
+        transcriptPurgedAt: null,
+        recordingPurgedAt: null,
+        redactedAt: null,
+      });
+    }
+
+    const pageSizes: number[] = [];
+    const pagedStore: RetentionDeletionStore = {
+      ...harness.store,
+      async listCandidateMeetingsForUser(userId, options) {
+        const res = await harness.store.listCandidateMeetingsForUser(
+          userId,
+          options
+        );
+        pageSizes.push(res.length);
+        return res;
+      },
+    };
+
+    const provider: StreamAssetDeleter = {
+      async deleteTranscriptions() {
+        return { deletedCount: 1 };
+      },
+      async deleteRecordings() {
+        return { deletedCount: 0 };
+      },
+      async deleteChatChannel() {
+        return { deleted: false };
+      },
+      async deleteCall() {
+        return { deleted: false };
+      },
+    };
+
+    const sweep = await runRetentionSweepForPolicy(
+      { store: pagedStore, provider, now: () => now },
+      {
+        userId: "user-1",
+        transcriptRetentionDays: 30,
+        recordingRetentionDays: null,
+        autoDeleteEnabled: true,
+        deletionMode: "redact_assets",
+        requireExportBeforeDelete: false,
+      },
+      { batchSize: 2 }
+    );
+
+    assert.equal(sweep.evaluated, 5);
+    assert.equal(sweep.purged, 5);
+    assert.deepEqual(pageSizes, [2, 2, 1]);
+
+    const policyRows = [
+      { id: "pol-1", userId: "u1" },
+      { id: "pol-2", userId: "u2" },
+      { id: "pol-3", userId: "u3" },
+    ];
+    const sentBatches: Array<{ stepId: string; userIds: string[] }> = [];
+
+    const fanout = await dispatchRetentionPolicySweeps({
+      pageSize: 2,
+      fanoutChunkSize: 1,
+      loadPolicyBatch: async (cursorId, limit) => {
+        const filtered = cursorId
+          ? policyRows.filter((row) => row.id > cursorId)
+          : policyRows;
+        return filtered.slice(0, limit);
+      },
+      sendEvents: async (stepId, events) => {
+        sentBatches.push({
+          stepId,
+          userIds: events.map((e) => e.data.userId),
+        });
+      },
+    });
+
+    assert.equal(fanout.policiesDispatched, 3);
+    assert.deepEqual(
+      sentBatches.flatMap((b) => b.userIds),
+      ["u1", "u2", "u3"]
+    );
   });
 });

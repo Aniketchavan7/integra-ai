@@ -60,6 +60,16 @@ export interface MeetingAssetRedactionPatch {
   redactedAt?: Date;
 }
 
+export interface CandidateMeetingPageCursor {
+  createdAt: Date;
+  id: string;
+}
+
+export interface CandidateMeetingListOptions {
+  limit?: number;
+  cursor?: CandidateMeetingPageCursor | null;
+}
+
 export interface RetentionDeletionStore {
   getDeletionRequest(
     id: string,
@@ -99,14 +109,15 @@ export interface RetentionDeletionStore {
     userId: string
   ): Promise<RetentionCandidateMeeting | null>;
   listCandidateMeetingsForUser(
-    userId: string
+    userId: string,
+    options?: CandidateMeetingListOptions
   ): Promise<RetentionCandidateMeeting[]>;
   redactMeetingAssets(
     meetingId: string,
     userId: string,
     patch: MeetingAssetRedactionPatch
-  ): Promise<void>;
-  deleteMeetingRow(meetingId: string, userId: string): Promise<void>;
+  ): Promise<boolean>;
+  deleteMeetingRow(meetingId: string, userId: string): Promise<boolean>;
   appendAuditLog(entry: AuditLogInput): Promise<void>;
 }
 
@@ -144,6 +155,11 @@ export interface RetentionSweepSummary {
   skipped: number;
 }
 
+export const DEFAULT_RETENTION_SWEEP_BATCH_SIZE = 100;
+
+const LEGAL_HOLD_BLOCKED_MESSAGE =
+  "Meeting is under legal hold and cannot be deleted until the hold is released.";
+
 function toErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
@@ -164,6 +180,67 @@ function cloneStepStates(states: DeletionStepStates): DeletionStepStates {
 const PROVIDER_STEPS: Array<
   Exclude<DeletionStepName, "database">
 > = ["stream_transcription", "stream_recording", "stream_chat", "stream_call"];
+
+function getCompletedProviderSteps(
+  stepStates: DeletionStepStates
+): Array<Exclude<DeletionStepName, "database">> {
+  return PROVIDER_STEPS.filter(
+    (step) => stepStates[step].status === "completed"
+  );
+}
+
+async function abortDueToLegalHold(
+  deps: DeletionExecutorDeps,
+  claimed: DeletionRequestRecord,
+  input: { userId: string; actorId: string | null },
+  stepStates: DeletionStepStates,
+  now: Date,
+  concurrentLegalHold: boolean
+): Promise<ExecuteDeletionResult> {
+  const completedExternalSteps = getCompletedProviderSteps(stepStates);
+  const hasPartialExternalDeletion = completedExternalSteps.length > 0;
+
+  if (concurrentLegalHold) {
+    stepStates.database = {
+      status: "failed",
+      error: LEGAL_HOLD_BLOCKED_MESSAGE,
+      updatedAt: now.toISOString(),
+    };
+  }
+
+  const nextStatus: DeletionRequestStatus = hasPartialExternalDeletion
+    ? "partial_failure"
+    : "failed";
+
+  const updated = await deps.store.updateDeletionRequest(
+    claimed.id,
+    input.userId,
+    {
+      status: nextStatus,
+      stepStates,
+      lastError: LEGAL_HOLD_BLOCKED_MESSAGE,
+    }
+  );
+
+  await deps.store.appendAuditLog({
+    userId: input.userId,
+    actorId: input.actorId,
+    meetingId: claimed.meetingId,
+    targetMeetingId: claimed.targetMeetingId,
+    targetMeetingName: claimed.targetMeetingName,
+    deletionRequestId: claimed.id,
+    action: "deletion_blocked_legal_hold",
+    status: nextStatus,
+    details: {
+      scope: claimed.scope,
+      reason: LEGAL_HOLD_BLOCKED_MESSAGE,
+      concurrentLegalHold,
+      partialExternalDeletion: completedExternalSteps,
+    },
+  });
+
+  return { claimed: true, request: updated };
+}
 
 export async function executeDeletionRequest(
   deps: DeletionExecutorDeps,
@@ -208,36 +285,19 @@ export async function executeDeletionRequest(
     claimed.targetMeetingId,
     input.userId
   );
+  const stepStates = cloneStepStates(claimed.stepStates);
 
   if (meeting?.legalHold) {
-    const blockedMessage =
-      "Meeting is under legal hold and cannot be deleted until the hold is released.";
-    const updated = await deps.store.updateDeletionRequest(
-      claimed.id,
-      input.userId,
-      {
-        status: "failed",
-        lastError: blockedMessage,
-      }
+    return abortDueToLegalHold(
+      deps,
+      claimed,
+      { userId: input.userId, actorId },
+      stepStates,
+      now,
+      false
     );
-    await deps.store.appendAuditLog({
-      userId: input.userId,
-      actorId,
-      meetingId: claimed.meetingId,
-      targetMeetingId: claimed.targetMeetingId,
-      targetMeetingName: claimed.targetMeetingName,
-      deletionRequestId: claimed.id,
-      action: "deletion_blocked_legal_hold",
-      status: "failure",
-      details: {
-        scope: claimed.scope,
-        reason: blockedMessage,
-      },
-    });
-    return { claimed: true, request: updated };
   }
 
-  const stepStates = cloneStepStates(claimed.stepStates);
   const stepErrors: string[] = [];
 
   const runProviderStep = async (
@@ -320,6 +380,24 @@ export async function executeDeletionRequest(
     });
   }
 
+  // Revalidate legal hold right before any destructive database mutation
+  // (including partial asset redactions) to defeat TOCTOU races.
+  const latestMeetingBeforeDb = await deps.store.getMeetingForDeletion(
+    claimed.targetMeetingId,
+    input.userId
+  );
+
+  if (latestMeetingBeforeDb?.legalHold) {
+    return abortDueToLegalHold(
+      deps,
+      claimed,
+      { userId: input.userId, actorId },
+      stepStates,
+      now,
+      true
+    );
+  }
+
   const anyProviderFailed = PROVIDER_STEPS.some(
     (step) => stepStates[step].status === "failed"
   );
@@ -327,7 +405,7 @@ export async function executeDeletionRequest(
   if (anyProviderFailed) {
     // For partial redactions, clear database URLs for assets that were already
     // deleted on Stream so the UI never references removed external URLs.
-    if (meeting && claimed.scope !== "meeting") {
+    if (latestMeetingBeforeDb && claimed.scope !== "meeting") {
       const partialPatch: MeetingAssetRedactionPatch = {};
       if (stepStates.stream_transcription.status === "completed") {
         partialPatch.transcriptUrl = null;
@@ -338,11 +416,27 @@ export async function executeDeletionRequest(
         partialPatch.recordingPurgedAt = now;
       }
       if (Object.keys(partialPatch).length > 0) {
-        await deps.store.redactMeetingAssets(
+        const modified = await deps.store.redactMeetingAssets(
           claimed.targetMeetingId,
           input.userId,
           partialPatch
         );
+        if (!modified) {
+          const postCheck = await deps.store.getMeetingForDeletion(
+            claimed.targetMeetingId,
+            input.userId
+          );
+          if (postCheck?.legalHold) {
+            return abortDueToLegalHold(
+              deps,
+              claimed,
+              { userId: input.userId, actorId },
+              stepStates,
+              now,
+              true
+            );
+          }
+        }
       }
     }
 
@@ -381,9 +475,10 @@ export async function executeDeletionRequest(
 
   if (stepStates.database.status !== "completed") {
     try {
+      let modified = true;
       if (claimed.scope === "transcript") {
-        if (meeting) {
-          await deps.store.redactMeetingAssets(
+        if (latestMeetingBeforeDb) {
+          modified = await deps.store.redactMeetingAssets(
             claimed.targetMeetingId,
             input.userId,
             {
@@ -393,8 +488,8 @@ export async function executeDeletionRequest(
           );
         }
       } else if (claimed.scope === "recording") {
-        if (meeting) {
-          await deps.store.redactMeetingAssets(
+        if (latestMeetingBeforeDb) {
+          modified = await deps.store.redactMeetingAssets(
             claimed.targetMeetingId,
             input.userId,
             {
@@ -404,8 +499,8 @@ export async function executeDeletionRequest(
           );
         }
       } else if (claimed.scope === "assets") {
-        if (meeting) {
-          await deps.store.redactMeetingAssets(
+        if (latestMeetingBeforeDb) {
+          modified = await deps.store.redactMeetingAssets(
             claimed.targetMeetingId,
             input.userId,
             {
@@ -419,10 +514,29 @@ export async function executeDeletionRequest(
           );
         }
       } else if (claimed.scope === "meeting") {
-        await deps.store.deleteMeetingRow(
+        if (latestMeetingBeforeDb) {
+          modified = await deps.store.deleteMeetingRow(
+            claimed.targetMeetingId,
+            input.userId
+          );
+        }
+      }
+
+      if (!modified && latestMeetingBeforeDb) {
+        const postWriteMeeting = await deps.store.getMeetingForDeletion(
           claimed.targetMeetingId,
           input.userId
         );
+        if (postWriteMeeting?.legalHold) {
+          return abortDueToLegalHold(
+            deps,
+            claimed,
+            { userId: input.userId, actorId },
+            stepStates,
+            now,
+            true
+          );
+        }
       }
 
       stepStates.database = {
@@ -556,9 +670,35 @@ export async function cancelDeletionRequest(
   return { cancelled: true, request: updated };
 }
 
+export async function listAllCandidateMeetingsForUser(
+  store: Pick<RetentionDeletionStore, "listCandidateMeetingsForUser">,
+  userId: string,
+  batchSize: number = DEFAULT_RETENTION_SWEEP_BATCH_SIZE
+): Promise<RetentionCandidateMeeting[]> {
+  const all: RetentionCandidateMeeting[] = [];
+  let cursor: CandidateMeetingPageCursor | null = null;
+  const pageSize = Math.max(1, Math.trunc(batchSize));
+
+  while (true) {
+    const batch = await store.listCandidateMeetingsForUser(userId, {
+      limit: pageSize,
+      cursor,
+    });
+    all.push(...batch);
+    if (batch.length < pageSize) {
+      break;
+    }
+    const last = batch[batch.length - 1];
+    cursor = { createdAt: last.createdAt, id: last.id };
+  }
+
+  return all;
+}
+
 export async function runRetentionSweepForPolicy(
   deps: DeletionExecutorDeps,
-  policy: RetentionPolicyConfig
+  policy: RetentionPolicyConfig,
+  options?: { batchSize?: number }
 ): Promise<RetentionSweepSummary> {
   const now = (deps.now ?? (() => new Date()))();
   const summary: RetentionSweepSummary = {
@@ -575,108 +715,181 @@ export async function runRetentionSweepForPolicy(
     return summary;
   }
 
-  const candidates = await deps.store.listCandidateMeetingsForUser(
-    policy.userId
+  const batchSize = Math.max(
+    1,
+    Math.trunc(options?.batchSize ?? DEFAULT_RETENTION_SWEEP_BATCH_SIZE)
   );
+  let cursor: CandidateMeetingPageCursor | null = null;
 
-  for (const meeting of candidates) {
-    summary.evaluated += 1;
-    const evaluation = evaluateMeetingRetention(meeting, policy, now);
-
-    if (evaluation.action === "skip_legal_hold") {
-      summary.skippedLegalHold += 1;
-      await deps.store.appendAuditLog({
-        userId: policy.userId,
-        actorId: null,
-        meetingId: meeting.id,
-        targetMeetingId: meeting.id,
-        targetMeetingName: meeting.name,
-        action: "retention_sweep_skipped_legal_hold",
-        status: "skipped",
-        details: {
-          reason: "legal_hold",
-        },
-      });
-      continue;
-    }
-
-    if (evaluation.action !== "purge" || !evaluation.scope) {
-      summary.skipped += 1;
-      continue;
-    }
-
-    const idempotencyKey = buildRetentionIdempotencyKey(
+  while (true) {
+    const candidates = await deps.store.listCandidateMeetingsForUser(
       policy.userId,
-      meeting.id,
-      evaluation.scope
-    );
-
-    const { created, request } = await deps.store.createOrFindRetentionRequest(
       {
-        userId: policy.userId,
-        meetingId: meeting.id,
-        meetingName: meeting.name,
-        scope: evaluation.scope,
-        idempotencyKey,
-        stepStates: createInitialStepStates(evaluation.scope),
-        reason: `Automatic retention policy (${policy.deletionMode})`,
+        limit: batchSize,
+        cursor,
       }
     );
 
-    if (created) {
-      await deps.store.appendAuditLog({
+    if (candidates.length === 0) {
+      break;
+    }
+
+    for (const meeting of candidates) {
+      summary.evaluated += 1;
+      const evaluation = evaluateMeetingRetention(meeting, policy, now);
+
+      if (evaluation.action === "skip_legal_hold") {
+        summary.skippedLegalHold += 1;
+        await deps.store.appendAuditLog({
+          userId: policy.userId,
+          actorId: null,
+          meetingId: meeting.id,
+          targetMeetingId: meeting.id,
+          targetMeetingName: meeting.name,
+          action: "retention_sweep_skipped_legal_hold",
+          status: "skipped",
+          details: {
+            reason: "legal_hold",
+          },
+        });
+        continue;
+      }
+
+      if (evaluation.action !== "purge" || !evaluation.scope) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      const idempotencyKey = buildRetentionIdempotencyKey(
+        policy.userId,
+        meeting.id,
+        evaluation.scope
+      );
+
+      const { created, request } =
+        await deps.store.createOrFindRetentionRequest({
+          userId: policy.userId,
+          meetingId: meeting.id,
+          meetingName: meeting.name,
+          scope: evaluation.scope,
+          idempotencyKey,
+          stepStates: createInitialStepStates(evaluation.scope),
+          reason: `Automatic retention policy (${policy.deletionMode})`,
+        });
+
+      if (created) {
+        await deps.store.appendAuditLog({
+          userId: policy.userId,
+          actorId: null,
+          meetingId: meeting.id,
+          targetMeetingId: meeting.id,
+          targetMeetingName: meeting.name,
+          deletionRequestId: request.id,
+          action: "deletion_requested",
+          status: "pending",
+          details: {
+            scope: evaluation.scope,
+            trigger: "retention_policy",
+            expiredAssets: evaluation.expiredAssets,
+          },
+        });
+      }
+
+      // Do not re-run completed, cancelled, or actively executing requests.
+      if (
+        request.status === "completed" ||
+        request.status === "cancelled" ||
+        request.status === "in_progress"
+      ) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      if (
+        (request.status === "partial_failure" || request.status === "failed") &&
+        request.attemptCount >= MAX_AUTO_RETRY_ATTEMPTS
+      ) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      const result = await executeDeletionRequest(deps, {
+        requestId: request.id,
         userId: policy.userId,
         actorId: null,
-        meetingId: meeting.id,
-        targetMeetingId: meeting.id,
-        targetMeetingName: meeting.name,
-        deletionRequestId: request.id,
-        action: "deletion_requested",
-        status: "pending",
-        details: {
-          scope: evaluation.scope,
-          trigger: "retention_policy",
-          expiredAssets: evaluation.expiredAssets,
-        },
       });
+
+      if (!result.claimed || !result.request) {
+        summary.skipped += 1;
+      } else if (result.request.status === "completed") {
+        summary.purged += 1;
+      } else if (result.request.status === "partial_failure") {
+        summary.partialFailures += 1;
+      } else if (result.request.status === "failed") {
+        summary.failed += 1;
+      } else {
+        summary.skipped += 1;
+      }
     }
 
-    // Do not re-run completed, cancelled, or actively executing requests.
-    if (
-      request.status === "completed" ||
-      request.status === "cancelled" ||
-      request.status === "in_progress"
-    ) {
-      summary.skipped += 1;
-      continue;
+    if (candidates.length < batchSize) {
+      break;
     }
-
-    if (
-      (request.status === "partial_failure" || request.status === "failed") &&
-      request.attemptCount >= MAX_AUTO_RETRY_ATTEMPTS
-    ) {
-      summary.skipped += 1;
-      continue;
-    }
-
-    const result = await executeDeletionRequest(deps, {
-      requestId: request.id,
-      userId: policy.userId,
-      actorId: null,
-    });
-
-    if (!result.claimed || !result.request) {
-      summary.skipped += 1;
-    } else if (result.request.status === "completed") {
-      summary.purged += 1;
-    } else if (result.request.status === "partial_failure") {
-      summary.partialFailures += 1;
-    } else if (result.request.status === "failed") {
-      summary.failed += 1;
-    } else {
-      summary.skipped += 1;
-    }
+    const last = candidates[candidates.length - 1];
+    cursor = { createdAt: last.createdAt, id: last.id };
   }
 
   return summary;
+}
+
+export async function dispatchRetentionPolicySweeps(deps: {
+  loadPolicyBatch: (
+    cursorId: string | null,
+    limit: number
+  ) => Promise<Array<{ id: string; userId: string }>>;
+  sendEvents: (
+    stepId: string,
+    events: Array<{
+      name: "meetings/retention.user-sweep";
+      data: { userId: string };
+    }>
+  ) => Promise<void>;
+  pageSize?: number;
+  fanoutChunkSize?: number;
+}): Promise<{ policiesDispatched: number }> {
+  const pageSize = Math.max(1, Math.trunc(deps.pageSize ?? 100));
+  const chunkSize = Math.max(1, Math.trunc(deps.fanoutChunkSize ?? 50));
+  let cursorId: string | null = null;
+  let batchNumber = 0;
+  let policiesDispatched = 0;
+
+  while (true) {
+    const policyBatch = await deps.loadPolicyBatch(cursorId, pageSize);
+    if (policyBatch.length === 0) {
+      break;
+    }
+
+    for (let offset = 0; offset < policyBatch.length; offset += chunkSize) {
+      const chunk = policyBatch.slice(offset, offset + chunkSize);
+      await deps.sendEvents(
+        `fanout-user-sweeps-${batchNumber}-${offset}`,
+        chunk.map((policy) => ({
+          name: "meetings/retention.user-sweep",
+          data: {
+            userId: policy.userId,
+          },
+        }))
+      );
+      policiesDispatched += chunk.length;
+    }
+
+    if (policyBatch.length < pageSize) {
+      break;
+    }
+
+    cursorId = policyBatch[policyBatch.length - 1].id;
+    batchNumber += 1;
+  }
+
+  return { policiesDispatched };
 }

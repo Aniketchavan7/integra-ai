@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -68,6 +68,14 @@ export const MeetingDeletionDialog = ({
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
   const [latestRequest, setLatestRequest] =
     useState<DeletionRequestSummary | null>(null);
+
+  useEffect(() => {
+    setScope("meeting");
+    setReason("");
+    setExecuteImmediately(true);
+    setConfirmPermanentDelete(false);
+    setLatestRequest(null);
+  }, [open, meetingId]);
 
   const policyQuery = useQuery(trpc.retention.getPolicy.queryOptions());
   const exportsQuery = useQuery(
@@ -236,7 +244,13 @@ export const MeetingDeletionDialog = ({
           <Label htmlFor="deletion-scope">Deletion scope</Label>
           <Select
             value={scope}
-            onValueChange={(value) => setScope(value as DeletionScope)}
+            onValueChange={(value) => {
+              const nextScope = value as DeletionScope;
+              setScope(nextScope);
+              if (nextScope !== "meeting") {
+                setConfirmPermanentDelete(false);
+              }
+            }}
           >
             <SelectTrigger id="deletion-scope">
               <SelectValue />

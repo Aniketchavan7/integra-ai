@@ -4,6 +4,7 @@ import {
   meetingsDeletionProcessor,
   meetingsProcessing,
   meetingsRetentionSweep,
+  meetingsRetentionUserSweep,
 } from "@/inngest/functions";
 
 export const { GET, POST, PUT } = serve({
@@ -12,5 +13,6 @@ export const { GET, POST, PUT } = serve({
     meetingsProcessing,
     meetingsDeletionProcessor,
     meetingsRetentionSweep,
+    meetingsRetentionUserSweep,
   ],
 });

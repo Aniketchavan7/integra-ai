@@ -7,17 +7,23 @@ import {
   setLegalHoldSchema,
 } from "../../schemas";
 import {
+  buildLegalHoldAuditDetails,
   buildRetentionIdempotencyKey,
   canCancelDeletionStatus,
   canRetryDeletionStatus,
   createInitialStepStates,
   deriveDeletionStatus,
+  doDeletionScopesConflict,
   evaluateMeetingRetention,
   extractStreamSessionFromTranscriptionUrl,
   formatMeetingExportMarkdown,
   isStreamNotFoundError,
   shouldSkipWebhookForRetention,
 } from "../policy-logic";
+import {
+  paginateAuditEntries,
+  resolveRetentionDays,
+} from "../../utils/retention-validation";
 
 describe("retention schemas", () => {
   it("validates retention day bounds and auto-delete requirements", () => {
@@ -350,5 +356,61 @@ describe("deletion state helpers & webhook safeguards", () => {
     assert.match(md, /# Meeting Export: Q4 Planning/);
     assert.match(md, /\*\*\[1:05\] Ada:\*\* Hello team/);
     assert.match(md, /Approve Q4 budget/);
+  });
+
+  it("preserves legalHoldReason snapshot in audit metadata for enable and release", () => {
+    const enabled = buildLegalHoldAuditDetails({
+      nextLegalHold: true,
+      previousLegalHoldReason: null,
+      nextLegalHoldReason: "Pending compliance audit",
+    });
+    assert.deepEqual(enabled, {
+      legalHold: true,
+      hasReason: true,
+      legalHoldReason: "Pending compliance audit",
+    });
+
+    const released = buildLegalHoldAuditDetails({
+      nextLegalHold: false,
+      previousLegalHoldReason: "Pending compliance audit",
+      nextLegalHoldReason: null,
+      releaseReason: "Audit closed",
+    });
+    assert.deepEqual(released, {
+      legalHold: false,
+      hasReason: true,
+      legalHoldReason: "Pending compliance audit",
+      releaseReason: "Audit closed",
+    });
+  });
+
+  it("detects conflicting active deletion scopes", () => {
+    assert.equal(doDeletionScopesConflict("meeting", "transcript"), true);
+    assert.equal(doDeletionScopesConflict("transcript", "meeting"), true);
+    assert.equal(doDeletionScopesConflict("assets", "recording"), true);
+    assert.equal(doDeletionScopesConflict("recording", "assets"), true);
+    assert.equal(doDeletionScopesConflict("transcript", "transcript"), true);
+    assert.equal(doDeletionScopesConflict("transcript", "recording"), false);
+  });
+
+  it("rejects fractional or blank custom retention days and paginates audit entries", () => {
+    assert.equal(resolveRetentionDays("never", ""), null);
+    assert.equal(resolveRetentionDays("30", ""), 30);
+    assert.equal(resolveRetentionDays("custom", "45"), 45);
+    assert.equal(Number.isNaN(resolveRetentionDays("custom", "14.5")), true);
+    assert.equal(Number.isNaN(resolveRetentionDays("custom", "")), true);
+    assert.equal(Number.isNaN(resolveRetentionDays("custom", "   ")), true);
+
+    const rows = Array.from({ length: 100 }, (_, idx) => ({ id: idx + 1 }));
+    const page1 = paginateAuditEntries(rows, 1, 25);
+    assert.equal(page1.items.length, 25);
+    assert.equal(page1.startIndex, 1);
+    assert.equal(page1.endIndex, 25);
+    assert.equal(page1.totalPages, 4);
+    assert.equal(page1.mayBeTruncated, true);
+
+    const page4 = paginateAuditEntries(rows, 4, 25);
+    assert.equal(page4.items[0].id, 76);
+    assert.equal(page4.endIndex, 100);
   });
 });

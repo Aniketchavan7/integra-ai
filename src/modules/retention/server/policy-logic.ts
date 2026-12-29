@@ -238,6 +238,47 @@ export function deriveDeletionStatus(
   return "pending";
 }
 
+export function buildLegalHoldAuditDetails(params: {
+  nextLegalHold: boolean;
+  previousLegalHoldReason: string | null | undefined;
+  nextLegalHoldReason: string | null | undefined;
+  releaseReason?: string | null;
+}) {
+  const snapshotReason = params.nextLegalHold
+    ? params.nextLegalHoldReason ?? null
+    : params.previousLegalHoldReason ?? null;
+
+  return {
+    legalHold: params.nextLegalHold,
+    hasReason: Boolean(snapshotReason),
+    legalHoldReason: snapshotReason,
+    ...(params.nextLegalHold
+      ? {}
+      : { releaseReason: params.releaseReason ?? null }),
+  };
+}
+
+export function doDeletionScopesConflict(
+  existingScope: DeletionScope,
+  requestedScope: DeletionScope
+): boolean {
+  if (existingScope === requestedScope) return true;
+  if (existingScope === "meeting" || requestedScope === "meeting") return true;
+  if (
+    existingScope === "assets" &&
+    (requestedScope === "transcript" || requestedScope === "recording")
+  ) {
+    return true;
+  }
+  if (
+    requestedScope === "assets" &&
+    (existingScope === "transcript" || existingScope === "recording")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function shouldSkipWebhookForRetention(
   meeting: {
     transcriptPurgedAt?: Date | null;

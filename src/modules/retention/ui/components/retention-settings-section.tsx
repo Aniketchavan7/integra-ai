@@ -45,6 +45,12 @@ import {
   type RetentionDeletionMode,
 } from "../../types";
 import { MAX_RETENTION_DAYS, MIN_RETENTION_DAYS } from "../../schemas";
+import {
+  AUDIT_FETCH_LIMIT,
+  AUDIT_PAGE_SIZE,
+  paginateAuditEntries,
+  resolveRetentionDays,
+} from "../../utils/retention-validation";
 
 const RETENTION_PRESETS = ["7", "30", "90", "180", "365"] as const;
 
@@ -60,13 +66,6 @@ function parsePresetOrCustom(days: number | null): {
     return { mode: asStr, custom: asStr };
   }
   return { mode: "custom", custom: asStr };
-}
-
-function resolveRetentionDays(mode: string, custom: string): number | null {
-  if (mode === "never") return null;
-  if (mode !== "custom") return Number(mode);
-  const parsed = Number(custom);
-  return Number.isFinite(parsed) ? Math.trunc(parsed) : NaN;
 }
 
 const deletionStatusVariant: Record<
@@ -123,6 +122,7 @@ export const RetentionSettingsSection = () => {
     useState<RetentionDeletionMode>("redact_assets");
   const [requireExportBeforeDelete, setRequireExportBeforeDelete] =
     useState(false);
+  const [auditPage, setAuditPage] = useState(1);
 
   useEffect(() => {
     if (!policyQuery.data) return;
@@ -227,6 +227,13 @@ export const RetentionSettingsSection = () => {
 
   const handleSavePolicy = (e: React.FormEvent) => {
     e.preventDefault();
+    if (policyQuery.isPending || policyQuery.isError) {
+      toast.error(
+        "Unable to save until your current retention policy is loaded."
+      );
+      return;
+    }
+
     const transcriptDays = resolveRetentionDays(
       transcriptMode,
       transcriptCustom
@@ -244,7 +251,7 @@ export const RetentionSettingsSection = () => {
           recordingDays > MAX_RETENTION_DAYS))
     ) {
       toast.error(
-        `Retention days must be between ${MIN_RETENTION_DAYS} and ${MAX_RETENTION_DAYS}.`
+        `Retention days must be a whole number between ${MIN_RETENTION_DAYS} and ${MAX_RETENTION_DAYS}.`
       );
       return;
     }
@@ -284,6 +291,28 @@ export const RetentionSettingsSection = () => {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {policyQuery.isError && (
+            <Alert variant="destructive" className="mb-5">
+              <AlertTriangleIcon className="size-4" />
+              <AlertTitle>Unable to load retention policy</AlertTitle>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {policyQuery.error?.message ||
+                    "Your saved retention settings could not be loaded. Saving is disabled so defaults do not overwrite your policy."}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void policyQuery.refetch()}
+                  disabled={policyQuery.isFetching}
+                >
+                  <RefreshCwIcon className="size-3.5" />
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
           <form onSubmit={handleSavePolicy} className="space-y-5">
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
@@ -293,6 +322,7 @@ export const RetentionSettingsSection = () => {
                 <Select
                   value={transcriptMode}
                   onValueChange={setTranscriptMode}
+                  disabled={policyQuery.isPending || policyQuery.isError}
                 >
                   <SelectTrigger id="transcript-retention">
                     <SelectValue placeholder="Select retention" />
@@ -310,11 +340,13 @@ export const RetentionSettingsSection = () => {
                 {transcriptMode === "custom" && (
                   <Input
                     type="number"
+                    step={1}
                     min={MIN_RETENTION_DAYS}
                     max={MAX_RETENTION_DAYS}
                     value={transcriptCustom}
                     onChange={(e) => setTranscriptCustom(e.target.value)}
-                    placeholder="Enter days (1-3650)"
+                    disabled={policyQuery.isPending || policyQuery.isError}
+                    placeholder="Enter whole days (1-3650)"
                     aria-label="Custom transcript retention days"
                   />
                 )}
@@ -322,7 +354,11 @@ export const RetentionSettingsSection = () => {
 
               <div className="space-y-2">
                 <Label htmlFor="recording-retention">Recording retention</Label>
-                <Select value={recordingMode} onValueChange={setRecordingMode}>
+                <Select
+                  value={recordingMode}
+                  onValueChange={setRecordingMode}
+                  disabled={policyQuery.isPending || policyQuery.isError}
+                >
                   <SelectTrigger id="recording-retention">
                     <SelectValue placeholder="Select retention" />
                   </SelectTrigger>
@@ -339,11 +375,13 @@ export const RetentionSettingsSection = () => {
                 {recordingMode === "custom" && (
                   <Input
                     type="number"
+                    step={1}
                     min={MIN_RETENTION_DAYS}
                     max={MAX_RETENTION_DAYS}
                     value={recordingCustom}
                     onChange={(e) => setRecordingCustom(e.target.value)}
-                    placeholder="Enter days (1-3650)"
+                    disabled={policyQuery.isPending || policyQuery.isError}
+                    placeholder="Enter whole days (1-3650)"
                     aria-label="Custom recording retention days"
                   />
                 )}
@@ -359,6 +397,7 @@ export const RetentionSettingsSection = () => {
                 onValueChange={(val) =>
                   setDeletionMode(val as RetentionDeletionMode)
                 }
+                disabled={policyQuery.isPending || policyQuery.isError}
               >
                 <SelectTrigger id="retention-deletion-mode">
                   <SelectValue />
@@ -393,6 +432,7 @@ export const RetentionSettingsSection = () => {
                   id="auto-delete-toggle"
                   checked={autoDeleteEnabled}
                   onCheckedChange={setAutoDeleteEnabled}
+                  disabled={policyQuery.isPending || policyQuery.isError}
                 />
               </div>
 
@@ -413,6 +453,7 @@ export const RetentionSettingsSection = () => {
                   id="require-export-toggle"
                   checked={requireExportBeforeDelete}
                   onCheckedChange={setRequireExportBeforeDelete}
+                  disabled={policyQuery.isPending || policyQuery.isError}
                 />
               </div>
             </div>
@@ -431,7 +472,14 @@ export const RetentionSettingsSection = () => {
             )}
 
             <div className="flex flex-wrap items-center gap-3">
-              <Button type="submit" disabled={upsertPolicy.isPending}>
+              <Button
+                type="submit"
+                disabled={
+                  upsertPolicy.isPending ||
+                  policyQuery.isPending ||
+                  policyQuery.isError
+                }
+              >
                 {upsertPolicy.isPending && (
                   <Loader2Icon className="size-4 animate-spin" />
                 )}
@@ -440,7 +488,11 @@ export const RetentionSettingsSection = () => {
               <Button
                 type="button"
                 variant="outline"
-                disabled={runSweep.isPending}
+                disabled={
+                  runSweep.isPending ||
+                  policyQuery.isPending ||
+                  policyQuery.isError
+                }
                 onClick={() => runSweep.mutate()}
               >
                 {runSweep.isPending ? (
@@ -645,32 +697,93 @@ export const RetentionSettingsSection = () => {
             <p className="text-sm text-muted-foreground">
               Loading audit trail...
             </p>
+          ) : auditQuery.isError ? (
+            <p className="text-sm text-destructive">
+              Unable to load audit trail: {auditQuery.error.message}
+            </p>
           ) : !auditQuery.data?.length ? (
             <p className="text-sm text-muted-foreground">
               No audit events recorded yet.
             </p>
-          ) : (
-            auditQuery.data.slice(0, 25).map((entry) => (
-              <div
-                key={entry.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
-              >
-                <div className="flex items-center gap-2 flex-wrap">
-                  <CheckCircle2Icon className="size-3.5 text-muted-foreground" />
-                  <span className="font-medium">{entry.action}</span>
-                  <Badge variant="outline">{entry.status}</Badge>
-                  {entry.targetMeetingName && (
+          ) : (() => {
+            const pagedAudit = paginateAuditEntries(
+              auditQuery.data,
+              auditPage,
+              AUDIT_PAGE_SIZE
+            );
+            return (
+              <>
+                {pagedAudit.mayBeTruncated && (
+                  <Alert>
+                    <HistoryIcon className="size-4" />
+                    <AlertTitle>Audit log window</AlertTitle>
+                    <AlertDescription>
+                      Showing the most recent {AUDIT_FETCH_LIMIT} audit events.
+                      Older entries remain preserved in the immutable audit
+                      table.
+                    </AlertDescription>
+                  </Alert>
+                )}
+                {pagedAudit.items.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <CheckCircle2Icon className="size-3.5 text-muted-foreground" />
+                      <span className="font-medium">{entry.action}</span>
+                      <Badge variant="outline">{entry.status}</Badge>
+                      {entry.targetMeetingName && (
+                        <span className="text-muted-foreground">
+                          ({entry.targetMeetingName})
+                        </span>
+                      )}
+                    </div>
                     <span className="text-muted-foreground">
-                      ({entry.targetMeetingName})
+                      {new Date(entry.createdAt).toLocaleString()}
                     </span>
-                  )}
-                </div>
-                <span className="text-muted-foreground">
-                  {new Date(entry.createdAt).toLocaleString()}
-                </span>
-              </div>
-            ))
-          )}
+                  </div>
+                ))}
+                {pagedAudit.totalCount > AUDIT_PAGE_SIZE && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-muted-foreground">
+                    <span>
+                      Showing {pagedAudit.startIndex}-{pagedAudit.endIndex} of{" "}
+                      {pagedAudit.totalCount} audit events
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={pagedAudit.page <= 1}
+                        onClick={() =>
+                          setAuditPage((p) => Math.max(1, p - 1))
+                        }
+                      >
+                        Previous
+                      </Button>
+                      <span>
+                        Page {pagedAudit.page} of {pagedAudit.totalPages}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={pagedAudit.page >= pagedAudit.totalPages}
+                        onClick={() =>
+                          setAuditPage((p) =>
+                            Math.min(pagedAudit.totalPages, p + 1)
+                          )
+                        }
+                      >
+                        Next
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </CardContent>
       </Card>
     </div>

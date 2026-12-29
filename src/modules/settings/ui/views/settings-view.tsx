@@ -28,6 +28,7 @@ import { GeneratedAvatar } from "@/components/generated-avatar";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RetentionSettingsSection } from "@/modules/retention/ui/components/retention-settings-section";
+import { RiskAlertPreferencesCard } from "../components/risk-alert-preferences-card";
 
 export interface SessionRecord {
   id: string;
@@ -343,6 +344,9 @@ export const SettingsView = ({
           </form>
         </CardContent>
       </Card>
+
+      {/* Post-Meeting Risk Alert Preferences */}
+      <RiskAlertPreferencesCard />
 
       {/* Active Sessions */}
       <Card>

@@ -205,8 +205,8 @@ export const MeetingIdView = ({ meetingId }: Props) => {
         meetingName={data.name}
         legalHold={data.legalHold}
         legalHoldReason={data.legalHoldReason}
-        hasTranscript={Boolean(data.transcriptUrl)}
-        hasRecording={Boolean(data.recordingUrl)}
+        hasTranscript={data.hasTranscript}
+        hasRecording={data.hasRecording}
         onDeletedMeeting={() => router.push("/meetings")}
       />
       <LegalHoldDialog

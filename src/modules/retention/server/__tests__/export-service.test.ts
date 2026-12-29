@@ -205,4 +205,108 @@ describe("meeting export service", () => {
     assert.equal(rejectCancel.cancelled, false);
     assert.equal(rejectCancel.reason, "invalid_status");
   });
+
+  it("respects purged/redacted state and media access policies without leaking raw Stream URLs", async () => {
+    const { makeDeps } = createExportHarness();
+    let fetchedTranscript = false;
+    let resolvedRecording = false;
+
+    const redactedRes = await createAndExecuteMeetingExport(
+      makeDeps({
+        async getMeetingData() {
+          return {
+            meeting: {
+              id: "mtg-1",
+              userId: "user-1",
+              name: "Redacted Sync",
+              status: "completed",
+              agenda: null,
+              scheduledAt: null,
+              startedAt: null,
+              endedAt: null,
+              legalHold: false,
+              legalHoldReason: null,
+              transcriptUrl: "https://stream.example.com/t.jsonl",
+              recordingUrl: "https://stream.example.com/r.mp4",
+              hasTranscript: false,
+              hasRecording: false,
+              transcriptPurgedAt: new Date("2026-12-27T00:00:00.000Z"),
+              recordingPurgedAt: new Date("2026-12-27T00:00:00.000Z"),
+              redactedAt: new Date("2026-12-27T00:00:00.000Z"),
+              summary: "Should be hidden when redacted",
+              createdAt: new Date("2026-12-20T00:00:00.000Z"),
+            },
+            decisions: [],
+            tasks: [],
+          };
+        },
+        async fetchTranscript() {
+          fetchedTranscript = true;
+          return [];
+        },
+        async resolveRecordingUrl() {
+          resolvedRecording = true;
+          return "/api/meetings/mtg-1/media/recording?token=signed";
+        },
+      }),
+      {
+        userId: "user-1",
+        meetingId: "mtg-1",
+        format: "json",
+        includeTranscript: true,
+        includeSummary: true,
+        includeDecisions: true,
+        includeTasks: true,
+        includeRecordingUrl: true,
+      }
+    );
+
+    assert.equal(fetchedTranscript, false);
+    assert.equal(resolvedRecording, false);
+    const parsedRedacted = JSON.parse(redactedRes.content!);
+    assert.equal(parsedRedacted.hasRecording, false);
+    assert.equal(parsedRedacted.hasTranscript, false);
+    assert.equal(parsedRedacted.recordingUrl, null);
+    assert.equal(parsedRedacted.transcript, null);
+    assert.equal(parsedRedacted.summary, null);
+
+    // Media policy disabled/revoked blocks raw URLs and uses signed proxy when allowed.
+    const allowedRes = await createAndExecuteMeetingExport(
+      makeDeps({
+        async resolveRecordingUrl() {
+          return "/api/meetings/mtg-1/media/recording?token=signed-abc";
+        },
+      }),
+      {
+        userId: "user-1",
+        meetingId: "mtg-1",
+        format: "json",
+        includeTranscript: true,
+        includeSummary: true,
+        includeDecisions: true,
+        includeTasks: true,
+        includeRecordingUrl: true,
+      }
+    );
+    const parsedAllowed = JSON.parse(allowedRes.content!);
+    assert.equal(
+      parsedAllowed.recordingUrl,
+      "/api/meetings/mtg-1/media/recording?token=signed-abc"
+    );
+    assert.equal(parsedAllowed.content?.includes("https://stream/r.mp4"), undefined);
+    assert.equal(allowedRes.content?.includes("https://stream/r.mp4"), false);
+
+    // When resolveRecordingUrl is omitted, raw Stream URL is never leaked.
+    const noSignerRes = await createAndExecuteMeetingExport(makeDeps(), {
+      userId: "user-1",
+      meetingId: "mtg-1",
+      format: "json",
+      includeTranscript: true,
+      includeSummary: true,
+      includeDecisions: true,
+      includeTasks: true,
+      includeRecordingUrl: true,
+    });
+    assert.equal(noSignerRes.content?.includes("https://stream/r.mp4"), false);
+  });
 });

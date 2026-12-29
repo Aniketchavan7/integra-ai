@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 
 import { db } from "@/db";
 import {
@@ -7,13 +7,17 @@ import {
   meetings,
 } from "@/db/schema";
 
-import type {
-  AuditLogInput,
-  DeletionRequestRecord,
-  MeetingAssetRedactionPatch,
-  RetentionDeletionStore,
+import {
+  DEFAULT_RETENTION_SWEEP_BATCH_SIZE,
+  type AuditLogInput,
+  type CandidateMeetingListOptions,
+  type DeletionRequestRecord,
+  type MeetingAssetRedactionPatch,
+  type RetentionDeletionStore,
 } from "./deletion-executor";
 import type { RetentionCandidateMeeting } from "./policy-logic";
+
+const MAX_CANDIDATE_BATCH_SIZE = 500;
 
 export function createDrizzleDeletionStore(): RetentionDeletionStore {
   return {
@@ -102,6 +106,8 @@ export function createDrizzleDeletionStore(): RetentionDeletionStore {
     },
 
     async createOrFindRetentionRequest(input) {
+      // Catch conflicts against both the non-cancelled idempotency partial index
+      // and the active (pending/in_progress) (target_meeting_id, scope) index.
       const inserted = await db
         .insert(meetingDeletionRequests)
         .values({
@@ -116,9 +122,7 @@ export function createDrizzleDeletionStore(): RetentionDeletionStore {
           stepStates: input.stepStates,
           reason: input.reason,
         })
-        .onConflictDoNothing({
-          target: meetingDeletionRequests.idempotencyKey,
-        })
+        .onConflictDoNothing()
         .returning();
 
       if (inserted[0]) {
@@ -128,18 +132,43 @@ export function createDrizzleDeletionStore(): RetentionDeletionStore {
         };
       }
 
-      const [existing] = await db
+      const [existingByIdempotency] = await db
         .select()
         .from(meetingDeletionRequests)
-        .where(eq(meetingDeletionRequests.idempotencyKey, input.idempotencyKey));
+        .where(
+          and(
+            eq(meetingDeletionRequests.idempotencyKey, input.idempotencyKey),
+            eq(meetingDeletionRequests.userId, input.userId),
+            ne(meetingDeletionRequests.status, "cancelled")
+          )
+        );
 
-      if (!existing) {
+      if (existingByIdempotency) {
+        return {
+          created: false,
+          request: existingByIdempotency as DeletionRequestRecord,
+        };
+      }
+
+      const [existingActive] = await db
+        .select()
+        .from(meetingDeletionRequests)
+        .where(
+          and(
+            eq(meetingDeletionRequests.userId, input.userId),
+            eq(meetingDeletionRequests.targetMeetingId, input.meetingId),
+            eq(meetingDeletionRequests.scope, input.scope),
+            inArray(meetingDeletionRequests.status, ["pending", "in_progress"])
+          )
+        );
+
+      if (!existingActive) {
         throw new Error("Unable to create or load retention deletion request");
       }
 
       return {
         created: false,
-        request: existing as DeletionRequestRecord,
+        request: existingActive as DeletionRequestRecord,
       };
     },
 
@@ -164,7 +193,19 @@ export function createDrizzleDeletionStore(): RetentionDeletionStore {
       return (row as RetentionCandidateMeeting | undefined) ?? null;
     },
 
-    async listCandidateMeetingsForUser(userId: string) {
+    async listCandidateMeetingsForUser(
+      userId: string,
+      options?: CandidateMeetingListOptions
+    ) {
+      const limit = Math.min(
+        MAX_CANDIDATE_BATCH_SIZE,
+        Math.max(
+          1,
+          Math.trunc(options?.limit ?? DEFAULT_RETENTION_SWEEP_BATCH_SIZE)
+        )
+      );
+      const cursor = options?.cursor ?? null;
+
       const rows = await db
         .select({
           id: meetings.id,
@@ -183,10 +224,20 @@ export function createDrizzleDeletionStore(): RetentionDeletionStore {
         .where(
           and(
             eq(meetings.userId, userId),
-            inArray(meetings.status, ["completed", "cancelled"])
+            inArray(meetings.status, ["completed", "cancelled"]),
+            cursor
+              ? or(
+                  lt(meetings.createdAt, cursor.createdAt),
+                  and(
+                    eq(meetings.createdAt, cursor.createdAt),
+                    lt(meetings.id, cursor.id)
+                  )
+                )
+              : undefined
           )
         )
-        .orderBy(desc(meetings.createdAt));
+        .orderBy(desc(meetings.createdAt), desc(meetings.id))
+        .limit(limit);
 
       return rows as RetentionCandidateMeeting[];
     },
@@ -196,19 +247,37 @@ export function createDrizzleDeletionStore(): RetentionDeletionStore {
       userId: string,
       patch: MeetingAssetRedactionPatch
     ) {
-      await db
+      const updated = await db
         .update(meetings)
         .set({
           ...patch,
           updatedAt: new Date(),
         })
-        .where(and(eq(meetings.id, meetingId), eq(meetings.userId, userId)));
+        .where(
+          and(
+            eq(meetings.id, meetingId),
+            eq(meetings.userId, userId),
+            eq(meetings.legalHold, false)
+          )
+        )
+        .returning({ id: meetings.id });
+
+      return updated.length > 0;
     },
 
     async deleteMeetingRow(meetingId: string, userId: string) {
-      await db
+      const deleted = await db
         .delete(meetings)
-        .where(and(eq(meetings.id, meetingId), eq(meetings.userId, userId)));
+        .where(
+          and(
+            eq(meetings.id, meetingId),
+            eq(meetings.userId, userId),
+            eq(meetings.legalHold, false)
+          )
+        )
+        .returning({ id: meetings.id });
+
+      return deleted.length > 0;
     },
 
     async appendAuditLog(entry: AuditLogInput) {

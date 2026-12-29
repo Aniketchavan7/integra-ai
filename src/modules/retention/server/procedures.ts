@@ -1,4 +1,3 @@
-import { nanoid } from "nanoid";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, inArray } from "drizzle-orm";
@@ -6,6 +5,7 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import {
   agents,
+  meetingAccessPolicies,
   meetingDecisionItems,
   meetingDeletionAudit,
   meetingDeletionRequests,
@@ -15,12 +15,13 @@ import {
   retentionPolicies,
   user,
 } from "@/db/schema";
-import { inngest } from "@/inngest/client";
 import {
   fetchTranscriptText,
   parseTranscript,
   TranscriptError,
 } from "@/modules/meetings/server/fetch-transcript";
+import { redactMeetingMediaFields } from "@/modules/meetings/server/media-access";
+import { issueSignedMediaUrl } from "@/modules/meetings/server/media-access-service";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 import {
@@ -35,6 +36,7 @@ import type { RetentionPolicyConfig } from "../types";
 import {
   cancelDeletionRequest,
   executeDeletionRequest,
+  listAllCandidateMeetingsForUser,
   runRetentionSweepForPolicy,
   type DeletionRequestRecord,
 } from "./deletion-executor";
@@ -45,8 +47,12 @@ import {
   type ExportRequestRecord,
 } from "./export-service";
 import {
+  createDrizzleManualDeletionDeps,
+  requestManualMeetingDeletion,
+} from "./manual-deletion";
+import {
+  buildLegalHoldAuditDetails,
   canRetryDeletionStatus,
-  createInitialStepStates,
   evaluateMeetingRetention,
   getDefaultRetentionPolicy,
 } from "./policy-logic";
@@ -134,6 +140,21 @@ export const retentionRouter = createTRPCRouter({
       const now = new Date();
       const trimmedReason = input.reason?.trim() || null;
 
+      const [existing] = await db
+        .select({
+          id: meetings.id,
+          legalHoldReason: meetings.legalHoldReason,
+        })
+        .from(meetings)
+        .where(and(eq(meetings.id, input.meetingId), eq(meetings.userId, userId)));
+
+      if (!existing) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
       const [updated] = await db
         .update(meetings)
         .set({
@@ -162,13 +183,15 @@ export const retentionRouter = createTRPCRouter({
           ? "legal_hold_enabled"
           : "legal_hold_released",
         status: "success",
-        details: {
-          legalHold: updated.legalHold,
-          hasReason: Boolean(updated.legalHoldReason),
-        },
+        details: buildLegalHoldAuditDetails({
+          nextLegalHold: updated.legalHold,
+          previousLegalHoldReason: existing.legalHoldReason,
+          nextLegalHoldReason: updated.legalHoldReason,
+          releaseReason: trimmedReason,
+        }),
       });
 
-      return updated;
+      return redactMeetingMediaFields(updated);
     }),
 
   requestExport: protectedProcedure
@@ -232,16 +255,24 @@ export const retentionRouter = createTRPCRouter({
             return row as ExportRequestRecord;
           },
           async getMeetingData(meetingId, ownerId) {
-            const [meeting] = await db
-              .select()
+            const [row] = await db
+              .select({
+                meeting: meetings,
+                policy: meetingAccessPolicies,
+              })
               .from(meetings)
+              .leftJoin(
+                meetingAccessPolicies,
+                eq(meetingAccessPolicies.meetingId, meetings.id)
+              )
               .where(
                 and(eq(meetings.id, meetingId), eq(meetings.userId, ownerId))
               );
 
-            if (!meeting) {
+            if (!row) {
               return null;
             }
+            const meeting = row.meeting;
 
             const [decisions, tasks] = await Promise.all([
               db
@@ -280,12 +311,26 @@ export const retentionRouter = createTRPCRouter({
 
             return {
               meeting,
+              mediaPolicy: row.policy ?? null,
               decisions,
               tasks: tasks.map((task) => ({
                 ...task,
                 dueAt: task.dueAt?.toISOString() ?? null,
               })),
             };
+          },
+          async resolveRecordingUrl(meeting) {
+            try {
+              const signed = await issueSignedMediaUrl({
+                meetingId: meeting.id,
+                actorUserId: userId,
+                asset: "recording",
+                download: true,
+              });
+              return signed.url;
+            } catch {
+              return null;
+            }
           },
           async fetchTranscript(transcriptUrl) {
             try {
@@ -457,121 +502,21 @@ export const retentionRouter = createTRPCRouter({
   requestDeletion: protectedProcedure
     .input(requestDeletionSchema)
     .mutation(async ({ ctx, input }) => {
-      const userId = ctx.auth.user.id;
-      const [meeting] = await db
-        .select()
-        .from(meetings)
-        .where(
-          and(eq(meetings.id, input.meetingId), eq(meetings.userId, userId))
-        );
-
-      if (!meeting) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Meeting not found",
-        });
-      }
-
-      if (meeting.legalHold) {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message:
-            "Meeting is under legal hold and cannot be deleted until the hold is released.",
-        });
-      }
-
-      const policy = await getUserPolicyRow(userId);
-      if (
-        policy.requireExportBeforeDelete &&
-        (input.scope === "meeting" || input.scope === "assets")
-      ) {
-        const [completedExport] = await db
-          .select({ id: meetingExportRequests.id })
-          .from(meetingExportRequests)
-          .where(
-            and(
-              eq(meetingExportRequests.userId, userId),
-              eq(meetingExportRequests.targetMeetingId, meeting.id),
-              eq(meetingExportRequests.status, "completed")
-            )
-          )
-          .limit(1);
-
-        if (!completedExport) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message:
-              "Retention policy requires a completed meeting export before deleting assets or the meeting.",
-          });
-        }
-      }
-
-      const [created] = await db
-        .insert(meetingDeletionRequests)
-        .values({
-          userId,
-          meetingId: meeting.id,
-          targetMeetingId: meeting.id,
-          targetMeetingName: meeting.name,
+      const { request } = await requestManualMeetingDeletion(
+        createDrizzleManualDeletionDeps(),
+        {
+          userId: ctx.auth.user.id,
+          meetingId: input.meetingId,
           scope: input.scope,
-          trigger: "manual",
-          status: "pending",
-          idempotencyKey: `manual:${nanoid()}`,
-          stepStates: createInitialStepStates(input.scope),
-          reason: input.reason?.trim() || null,
-          scheduledFor: input.scheduledFor ? new Date(input.scheduledFor) : null,
-        })
-        .returning();
-
-      await db.insert(meetingDeletionAudit).values({
-        userId,
-        actorId: userId,
-        meetingId: meeting.id,
-        targetMeetingId: meeting.id,
-        targetMeetingName: meeting.name,
-        deletionRequestId: created.id,
-        action: "deletion_requested",
-        status: "pending",
-        details: {
-          scope: input.scope,
-          trigger: "manual",
+          reason: input.reason,
           executeImmediately: input.executeImmediately,
-        },
-      });
-
-      if (!input.executeImmediately) {
-        try {
-          await inngest.send({
-            id: `deletion-${created.id}`,
-            name: "meetings/deletion.requested",
-            data: {
-              requestId: created.id,
-              userId,
-              scheduledFor: input.scheduledFor ?? null,
-            },
-          });
-        } catch (error) {
-          console.warn("Unable to dispatch queued deletion to Inngest", {
-            requestId: created.id,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        return created as DeletionRequestRecord;
-      }
-
-      const result = await executeDeletionRequest(
-        {
-          store: createDrizzleDeletionStore(),
-          provider: createStreamAssetDeleter(),
-        },
-        {
-          requestId: created.id,
-          userId,
-          actorId: userId,
+          scheduledFor: input.scheduledFor,
+          confirmPermanentDelete: input.confirmPermanentDelete,
+          via: "retention.requestDeletion",
         }
       );
 
-      return (result.request ?? created) as DeletionRequestRecord;
+      return request;
     }),
 
   retryDeletion: protectedProcedure
@@ -696,7 +641,7 @@ export const retentionRouter = createTRPCRouter({
     const userId = ctx.auth.user.id;
     const policy = await getUserPolicyRow(userId);
     const store = createDrizzleDeletionStore();
-    const candidates = await store.listCandidateMeetingsForUser(userId);
+    const candidates = await listAllCandidateMeetingsForUser(store, userId);
     const now = new Date();
 
     const items = candidates

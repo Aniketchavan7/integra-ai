@@ -1,8 +1,15 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, RefreshCw, SearchIcon, XCircleIcon } from "lucide-react";
+import {
+  DownloadIcon,
+  Loader2,
+  RefreshCw,
+  SearchIcon,
+  XCircleIcon,
+} from "lucide-react";
 import Highlighter from "react-highlight-words";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
 import { useTRPC } from "@/trpc/client";
 import { Input } from "@/components/ui/input";
@@ -19,6 +26,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarImage } from "@/components/ui/avatar";
 import { generateAvatarUri } from "@/lib/avatar";
 import { formatTranscriptTimestamp } from "./format-transcript-timestamp";
+import { triggerSignedDownload } from "./media-access-panel";
 
 const ALL_SPEAKERS = "all";
 const UNKNOWN_SPEAKER = "unknown";
@@ -30,21 +38,41 @@ interface Props {
   meetingId: string;
   currentTimeMs?: number | null;
   onTimestampClick?: (timestampMs: number) => void;
+  hasTranscript?: boolean;
 }
 
 export const Transcript = ({
   meetingId,
   currentTimeMs = null,
   onTimestampClick,
+  hasTranscript,
 }: Props) => {
   const trpc = useTRPC();
+  const queryClient = useQueryClient();
 
   const { data, error, isPending, isError, refetch, isRefetching } =
     useQuery(
       trpc.meetings.getTranscript.queryOptions({ id: meetingId })
     );
-  // Asking again cannot help here, so this error has no Retry button.
+  const downloadTranscript = useMutation(
+    trpc.meetings.requestMediaAccess.mutationOptions({
+      onSuccess: (result) => {
+        triggerSignedDownload(result.url);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId })
+        );
+      },
+      onError: (err) => {
+        toast.error(err.message);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId })
+        );
+      },
+    })
+  );
+  // Asking again cannot help for size or policy errors, so hide Retry.
   const isTooLarge = error?.data?.code === "PAYLOAD_TOO_LARGE";
+  const isPolicyDenied = error?.data?.code === "FORBIDDEN";
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSpeakerId, setSelectedSpeakerId] = useState(ALL_SPEAKERS);
@@ -219,16 +247,36 @@ export const Transcript = ({
             )}
           </div>
 
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-pressed={autoScrollEnabled}
-            aria-label="Toggle auto-scroll with playback"
-            onClick={() => setAutoScrollEnabled((enabled) => !enabled)}
-          >
-            Auto-scroll with playback: {autoScrollEnabled ? "On" : "Off"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {(hasTranscript || (data && data.length > 0)) && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={downloadTranscript.isPending}
+                onClick={() =>
+                  downloadTranscript.mutate({
+                    meetingId,
+                    asset: "transcript",
+                    download: true,
+                  })
+                }
+              >
+                <DownloadIcon className="size-4" aria-hidden="true" />
+                Download Transcript
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-pressed={autoScrollEnabled}
+              aria-label="Toggle auto-scroll with playback"
+              onClick={() => setAutoScrollEnabled((enabled) => !enabled)}
+            >
+              Auto-scroll with playback: {autoScrollEnabled ? "On" : "Off"}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -255,12 +303,12 @@ export const Transcript = ({
               className="flex flex-col items-start gap-3 rounded-md border p-4"
             >
               <p className="text-sm text-muted-foreground">
-                {isTooLarge
+                {isTooLarge || isPolicyDenied
                   ? error?.message
                   : "We couldn’t load this transcript. Please try again."}
               </p>
 
-              {!isTooLarge && (
+              {!isTooLarge && !isPolicyDenied && (
                 <Button
                   type="button"
                   variant="outline"

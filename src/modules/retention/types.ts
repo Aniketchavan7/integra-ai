@@ -77,6 +77,8 @@ export interface RetentionPolicyConfig {
 export interface MeetingExportPayload {
   exportedAt: string;
   format: ExportFormat;
+  hasRecording?: boolean;
+  hasTranscript?: boolean;
   meeting: {
     id: string;
     name: string;
