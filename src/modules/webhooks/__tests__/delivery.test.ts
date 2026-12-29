@@ -1203,7 +1203,6 @@ describe("webhook publishing, signing, redaction, retries, rotation, and deletio
       errorMessage: null,
       requestDurationMs: null,
       createdAt: created,
-      updatedAt: created,
     });
 
     const summary = await recoverStaleWebhookDeliveries({
