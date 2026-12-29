@@ -18,14 +18,13 @@ import { agents, meetings } from "@/db/schema";
 import { containsPattern } from "@/lib/like-pattern";
 import { streamVideo } from "@/lib/stream-video";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
-import {
-  DEFAULT_PAGE,
-  DEFAULT_PAGE_SIZE,
-  MAX_PAGE_SIZE,
-  MIN_PAGE_SIZE,
-} from "@/constants";
 
-import { agentGetOneSchema, agentsInsertSchema, agentsUpdateSchema } from "../schemas";
+import {
+  agentGetOneSchema,
+  agentsGetManySchema,
+  agentsInsertSchema,
+  agentsUpdateSchema,
+} from "../schemas";
 import { MeetingStatus } from "@/modules/meetings/types";
 
 export const agentsRouter = createTRPCRouter({
@@ -194,17 +193,7 @@ export const agentsRouter = createTRPCRouter({
     }),
 
   getMany: protectedProcedure
-    .input(
-      z.object({
-        page: z.number().default(DEFAULT_PAGE),
-        pageSize: z
-          .number()
-          .min(MIN_PAGE_SIZE)
-          .max(MAX_PAGE_SIZE)
-          .default(DEFAULT_PAGE_SIZE),
-        search: z.string().nullish(),
-      })
-    )
+    .input(agentsGetManySchema)
     .query(async ({ ctx, input }) => {
       const { search, page, pageSize } = input;
 
