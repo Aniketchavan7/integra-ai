@@ -85,3 +85,19 @@ test("disables providers with partial credentials and returns clear warnings", (
     assert.deepEqual(configuration.warnings, [warning]);
   }
 });
+
+test("trims whitespace-padded OAuth credentials before storing them", () => {
+  const configuration = getOAuthProviderConfiguration({
+    GOOGLE_CLIENT_ID: "  google-id\n",
+    GOOGLE_CLIENT_SECRET: "\tgoogle-secret  ",
+    GITHUB_CLIENT_ID: " github-id ",
+    GITHUB_CLIENT_SECRET: "  github-secret\r\n",
+  });
+
+  assert.deepEqual(configuration.socialProviders, {
+    google: { clientId: "google-id", clientSecret: "google-secret" },
+    github: { clientId: "github-id", clientSecret: "github-secret" },
+  });
+  assert.deepEqual(configuration.availableProviders, ["google", "github"]);
+  assert.deepEqual(configuration.warnings, []);
+});
