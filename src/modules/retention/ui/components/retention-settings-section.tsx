@@ -8,6 +8,7 @@ import {
   ArchiveIcon,
   CheckCircle2Icon,
   DownloadIcon,
+  FileTextIcon,
   HistoryIcon,
   Loader2Icon,
   PlayIcon,
@@ -51,6 +52,11 @@ import {
   paginateAuditEntries,
   resolveRetentionDays,
 } from "../../utils/retention-validation";
+import { triggerExportDownload } from "../../utils/download-export";
+import {
+  type ComplianceReportFormat,
+  formatComplianceExportError,
+} from "../../utils/compliance-redaction";
 
 const RETENTION_PRESETS = ["7", "30", "90", "180", "365"] as const;
 
@@ -123,6 +129,15 @@ export const RetentionSettingsSection = () => {
   const [requireExportBeforeDelete, setRequireExportBeforeDelete] =
     useState(false);
   const [auditPage, setAuditPage] = useState(1);
+  const [complianceFormat, setComplianceFormat] =
+    useState<ComplianceReportFormat>("json");
+  const [complianceError, setComplianceError] = useState<string | null>(null);
+  const [lastComplianceExport, setLastComplianceExport] = useState<{
+    filename: string;
+    format: ComplianceReportFormat;
+    reportHash: string;
+    generatedAt: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!policyQuery.data) return;
@@ -221,6 +236,33 @@ export const RetentionSettingsSection = () => {
       },
       onError: (error) => {
         toast.error(error.message);
+      },
+    })
+  );
+
+  const exportComplianceReport = useMutation(
+    trpc.retention.exportComplianceReport.mutationOptions({
+      onMutate: () => {
+        setComplianceError(null);
+      },
+      onSuccess: async (result) => {
+        triggerExportDownload(result.content, result.filename, result.mimeType);
+        setComplianceError(null);
+        setLastComplianceExport({
+          filename: result.filename,
+          format: result.format,
+          reportHash: result.report.verification.reportHash,
+          generatedAt: result.report.generatedAt,
+        });
+        toast.success(`Compliance report exported (${result.filename}).`);
+        await queryClient.invalidateQueries(
+          trpc.retention.listAuditLogs.queryOptions({})
+        );
+      },
+      onError: (error) => {
+        const message = formatComplianceExportError(error);
+        setComplianceError(message);
+        toast.error(message);
       },
     })
   );
@@ -504,6 +546,85 @@ export const RetentionSettingsSection = () => {
               </Button>
             </div>
           </form>
+        </CardContent>
+      </Card>
+
+      {/* Legal-Hold Compliance Report */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-lg">
+            <FileTextIcon className="size-4" />
+            Legal-Hold &amp; Compliance Report
+          </CardTitle>
+          <CardDescription>
+            Export a redacted compliance report covering your active retention
+            policy, legal holds, deletion and export counts, and recent audit
+            verification hashes.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="space-y-1.5 min-w-[200px]">
+              <Label htmlFor="compliance-report-format">Report format</Label>
+              <Select
+                value={complianceFormat}
+                onValueChange={(val) =>
+                  setComplianceFormat(val as ComplianceReportFormat)
+                }
+                disabled={exportComplianceReport.isPending}
+              >
+                <SelectTrigger id="compliance-report-format">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="json">Structured JSON (.json)</SelectItem>
+                  <SelectItem value="markdown">
+                    PDF-ready Markdown (.md)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <Button
+              type="button"
+              variant="outline"
+              disabled={exportComplianceReport.isPending}
+              onClick={() =>
+                exportComplianceReport.mutate({ format: complianceFormat })
+              }
+            >
+              {exportComplianceReport.isPending ? (
+                <Loader2Icon className="size-4 animate-spin" />
+              ) : (
+                <DownloadIcon className="size-4" />
+              )}
+              {exportComplianceReport.isPending
+                ? "Generating Report..."
+                : "Export Compliance Report"}
+            </Button>
+          </div>
+
+          {complianceError && (
+            <Alert variant="destructive">
+              <XCircleIcon className="size-4" />
+              <AlertTitle>Compliance export failed</AlertTitle>
+              <AlertDescription>{complianceError}</AlertDescription>
+            </Alert>
+          )}
+
+          {lastComplianceExport && !complianceError && (
+            <Alert>
+              <CheckCircle2Icon className="size-4" />
+              <AlertTitle>Compliance report ready</AlertTitle>
+              <AlertDescription>
+                Downloaded <span className="font-medium">{lastComplianceExport.filename}</span>{" "}
+                ({lastComplianceExport.format.toUpperCase()}) · Verification{" "}
+                <code className="text-xs break-all">
+                  {lastComplianceExport.reportHash}
+                </code>
+              </AlertDescription>
+            </Alert>
+          )}
         </CardContent>
       </Card>
 

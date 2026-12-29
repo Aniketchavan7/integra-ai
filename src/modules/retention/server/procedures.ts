@@ -26,12 +26,14 @@ import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 import {
   deletionRequestIdSchema,
+  exportComplianceReportSchema,
   exportRequestIdSchema,
   requestDeletionSchema,
   requestExportSchema,
   retentionPolicyUpsertSchema,
   setLegalHoldSchema,
 } from "../schemas";
+import { createComplianceReportExport } from "./compliance-report";
 import type { RetentionPolicyConfig } from "../types";
 import {
   cancelDeletionRequest,
@@ -694,4 +696,108 @@ export const retentionRouter = createTRPCRouter({
       }
     );
   }),
+
+  exportComplianceReport: protectedProcedure
+    .input(exportComplianceReportSchema)
+    .mutation(async ({ ctx, input }) => {
+      const userId = ctx.auth.user.id;
+      const [
+        policy,
+        userMeetings,
+        deletionRequests,
+        exportRequests,
+        auditLogs,
+      ] = await Promise.all([
+        getUserPolicyRow(userId),
+        db
+          .select({
+            id: meetings.id,
+            userId: meetings.userId,
+            name: meetings.name,
+            status: meetings.status,
+            legalHold: meetings.legalHold,
+            legalHoldReason: meetings.legalHoldReason,
+            transcriptPurgedAt: meetings.transcriptPurgedAt,
+            recordingPurgedAt: meetings.recordingPurgedAt,
+            redactedAt: meetings.redactedAt,
+            endedAt: meetings.endedAt,
+            createdAt: meetings.createdAt,
+          })
+          .from(meetings)
+          .where(eq(meetings.userId, userId)),
+        db
+          .select({
+            id: meetingDeletionRequests.id,
+            userId: meetingDeletionRequests.userId,
+            scope: meetingDeletionRequests.scope,
+            trigger: meetingDeletionRequests.trigger,
+            status: meetingDeletionRequests.status,
+            createdAt: meetingDeletionRequests.createdAt,
+            completedAt: meetingDeletionRequests.completedAt,
+          })
+          .from(meetingDeletionRequests)
+          .where(eq(meetingDeletionRequests.userId, userId)),
+        db
+          .select({
+            id: meetingExportRequests.id,
+            userId: meetingExportRequests.userId,
+            format: meetingExportRequests.format,
+            status: meetingExportRequests.status,
+            createdAt: meetingExportRequests.createdAt,
+            completedAt: meetingExportRequests.completedAt,
+          })
+          .from(meetingExportRequests)
+          .where(eq(meetingExportRequests.userId, userId)),
+        db
+          .select({
+            id: meetingDeletionAudit.id,
+            userId: meetingDeletionAudit.userId,
+            actorId: meetingDeletionAudit.actorId,
+            meetingId: meetingDeletionAudit.meetingId,
+            targetMeetingId: meetingDeletionAudit.targetMeetingId,
+            targetMeetingName: meetingDeletionAudit.targetMeetingName,
+            deletionRequestId: meetingDeletionAudit.deletionRequestId,
+            exportRequestId: meetingDeletionAudit.exportRequestId,
+            action: meetingDeletionAudit.action,
+            status: meetingDeletionAudit.status,
+            details: meetingDeletionAudit.details,
+            createdAt: meetingDeletionAudit.createdAt,
+          })
+          .from(meetingDeletionAudit)
+          .where(eq(meetingDeletionAudit.userId, userId))
+          .orderBy(desc(meetingDeletionAudit.createdAt))
+          .limit(Math.max(input.auditLimit, 250)),
+      ]);
+
+      const exported = createComplianceReportExport(
+        {
+          userId,
+          policy,
+          meetings: userMeetings,
+          deletionRequests,
+          exportRequests,
+          auditLogs,
+          auditLimit: input.auditLimit,
+        },
+        input.format
+      );
+
+      await db.insert(meetingDeletionAudit).values({
+        userId,
+        actorId: userId,
+        meetingId: null,
+        targetMeetingId: null,
+        targetMeetingName: null,
+        action: "compliance_report_exported",
+        status: "success",
+        details: {
+          format: input.format,
+          reportHash: exported.report.verification.reportHash,
+          heldMeetingsCount: exported.report.counts.heldMeetings,
+          auditEventsIncluded: exported.report.counts.auditEventsIncluded,
+        },
+      });
+
+      return exported;
+    }),
 });
