@@ -31,6 +31,7 @@ import {
   riskAlertPreferences,
   user,
 } from "@/db/schema";
+import { containsPattern } from "@/lib/like-pattern";
 import {
   createDrizzleManualDeletionDeps,
   requestManualMeetingDeletion,
@@ -78,6 +79,10 @@ import {
   RISK_STATUSES,
   riskAlertPreferencesSchema,
 } from "./risk-detection";
+import {
+  buildMeetingWebhookIdempotencyKey,
+  emitMeetingWebhookEvent,
+} from "@/modules/webhooks/server/emit";
 
 const decisionItemSelection = {
   ...getTableColumns(meetingDecisionItems),
@@ -129,7 +134,7 @@ export const meetingsRouter = createTRPCRouter({
 
       const [claimedMeeting] = await db
         .update(meetings)
-        .set({ status: "processing", summary: null })
+        .set({ status: "processing", summary: null, updatedAt: new Date() })
         .where(
           and(
             eq(meetings.id, input.id),
@@ -144,11 +149,16 @@ export const meetingsRouter = createTRPCRouter({
         throw new TRPCError({ code: "CONFLICT", message: "Summary processing is already in progress" });
       }
 
+      let inngestEventId: string | undefined;
       try {
-        await inngest.send({
+        const sendResult = await inngest.send({
           name: "meetings/processing",
           data: { meetingId: claimedMeeting.id, transcriptUrl: claimedMeeting.transcriptUrl },
         });
+        const ids = (sendResult as { ids?: unknown[] } | undefined)?.ids;
+        if (Array.isArray(ids) && typeof ids[0] === "string") {
+          inngestEventId = ids[0];
+        }
       } catch (error) {
         await db
           .update(meetings)
@@ -158,10 +168,27 @@ export const meetingsRouter = createTRPCRouter({
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Unable to retry summary processing" });
       }
 
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.processing",
+        meeting: claimedMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.processing",
+          meeting: claimedMeeting,
+          qualifier: inngestEventId,
+        }),
+      });
+
       return { status: "processing" as const };
     }),
   generateChatToken: protectedProcedure.mutation(async ({ ctx }) => {
-    const token = streamChat.createToken(ctx.auth.user.id);
+    const now = Math.floor(Date.now() / 1000);
+    // Expires after one hour, so a leaked token does not work forever. The
+    // issued-at time is 60 seconds back to allow for small clock differences.
+    const token = streamChat.createToken(
+      ctx.auth.user.id,
+      now + 3600,
+      now - 60
+    );
     await streamChat.upsertUser(
       withRegularStreamRole({
         id: ctx.auth.user.id,
@@ -892,13 +919,16 @@ export const meetingsRouter = createTRPCRouter({
       }),
     ]);
 
-    const expirationTime = Math.floor(Date.now() / 1000) + 3600; // 1 Hour
-    const issuedAt = Math.floor(Date.now() / 1000) - 60;
+    const now = Math.floor(Date.now() / 1000);
+    const expirationTime = now + 3600; // 1 Hour
+    // Backdate the token by 60 seconds so a small clock difference between this
+    // server and Stream does not make a new token look issued in the future.
+    const issuedAt = now - 60;
 
     const token = streamVideo.generateUserToken({
       user_id: ctx.auth.user.id,
       exp: expirationTime,
-      validity_in_seconds: issuedAt,
+      iat: issuedAt,
     });
 
     return token;
@@ -951,6 +981,15 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.cancelled",
+        meeting: cancelledMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.cancelled",
+          meeting: cancelledMeeting,
+        }),
+      });
+
       return redactMeetingMediaFields(cancelledMeeting);
     }),
   remove: protectedProcedure
@@ -976,13 +1015,25 @@ export const meetingsRouter = createTRPCRouter({
       );
 
       if (request.status !== "completed") {
+        const isLegalHold = Boolean(
+          request.lastError?.toLowerCase().includes("legal hold")
+        );
         throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
+          code: isLegalHold ? "PRECONDITION_FAILED" : "INTERNAL_SERVER_ERROR",
           message:
             request.lastError ||
             "Meeting deletion failed partway through. Retry from Settings > Retention & Deletion.",
         });
       }
+
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.deleted",
+        meeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.deleted",
+          meeting,
+        }),
+      });
 
       return redactMeetingMediaFields(meeting);
     }),
@@ -1067,6 +1118,15 @@ export const meetingsRouter = createTRPCRouter({
           message: agentChanged ? "Agent not found" : "Meeting not found",
         });
       }
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.updated",
+        meeting: updatedMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.updated",
+          meeting: updatedMeeting,
+        }),
+      });
+
       return redactMeetingMediaFields(updatedMeeting);
     }),
   create: protectedProcedure
@@ -1166,6 +1226,15 @@ export const meetingsRouter = createTRPCRouter({
         if (!createdMeeting) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
         }
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.created",
+          meeting: createdMeeting,
+          idempotencyKey: buildMeetingWebhookIdempotencyKey({
+            eventType: "meeting.created",
+            meeting: createdMeeting,
+          }),
+        });
+
         return redactMeetingMediaFields(createdMeeting);
       } catch (error) {
         try {
@@ -1412,7 +1481,7 @@ export const meetingsRouter = createTRPCRouter({
 
       const conditions = and(
         eq(meetings.userId, ctx.auth.user.id),
-        search ? ilike(meetings.name, `%${search}%`) : undefined,
+        search ? ilike(meetings.name, containsPattern(search)) : undefined,
         status ? eq(meetings.status, status) : undefined,
         agentId ? eq(meetings.agentId, agentId) : undefined,
         from ? gte(meetings.createdAt, new Date(from)) : undefined,

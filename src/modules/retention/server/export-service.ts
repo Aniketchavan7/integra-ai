@@ -1,5 +1,6 @@
 import {
   evaluateMediaAccess,
+  redactSignedUrlsInText,
   type MeetingMediaPolicy,
 } from "@/modules/meetings/server/media-access";
 
@@ -275,8 +276,11 @@ export async function createAndExecuteMeetingExport(
           : "application/json;charset=utf-8",
     };
   } catch (error) {
-    const message =
+    const rawMessage =
       error instanceof Error ? error.message : "Failed to generate export";
+    const message =
+      redactSignedUrlsInText(rawMessage).slice(0, 240) ||
+      "Failed to generate export";
     const failed = await deps.updateRequest(processing.id, input.userId, {
       status: "failed",
       errorMessage: message,

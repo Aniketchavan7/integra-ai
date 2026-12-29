@@ -10,7 +10,11 @@ import {
 
 function createExportHarness() {
   const requests = new Map<string, ExportRequestRecord>();
-  const audits: Array<{ action: string; status: string }> = [];
+  const audits: Array<{
+    action: string;
+    status: string;
+    details?: Record<string, unknown>;
+  }> = [];
   let seq = 1;
   const now = new Date("2026-12-28T00:00:00.000Z");
 
@@ -308,5 +312,40 @@ describe("meeting export service", () => {
       includeRecordingUrl: true,
     });
     assert.equal(noSignerRes.content?.includes("https://stream/r.mp4"), false);
+  });
+
+  it("redacts signed URLs and tokens from export failure errorMessage and audit details", async () => {
+    const { makeDeps, audits } = createExportHarness();
+    const res = await createAndExecuteMeetingExport(
+      makeDeps({
+        async fetchTranscript() {
+          throw new Error(
+            "Upstream 403 fetching https://cdn.stream.example.com/tr.jsonl?token=secret-tok-123&sig=abc"
+          );
+        },
+      }),
+      {
+        userId: "user-1",
+        meetingId: "mtg-1",
+        format: "json",
+        includeTranscript: true,
+        includeSummary: true,
+        includeDecisions: true,
+        includeTasks: true,
+        includeRecordingUrl: false,
+      }
+    );
+
+    assert.equal(res.request.status, "failed");
+    assert.ok(res.request.errorMessage);
+    assert.equal(res.request.errorMessage.includes("secret-tok-123"), false);
+    assert.equal(res.request.errorMessage.includes("cdn.stream.example.com"), false);
+    assert.equal(res.request.errorMessage.includes("Upstream 403"), true);
+
+    const failureAudit = audits.find((a) => a.action === "export_failed");
+    assert.ok(failureAudit);
+    const auditErr = String(failureAudit.details?.error ?? "");
+    assert.equal(auditErr.includes("secret-tok-123"), false);
+    assert.equal(auditErr.includes("cdn.stream.example.com"), false);
   });
 });

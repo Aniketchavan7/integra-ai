@@ -3,18 +3,18 @@ import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { db } from "@/db";
 
 import * as schema from "@/db/schema";
+import { getOAuthProviderConfiguration } from "@/lib/oauth-providers";
+
+const oauthConfiguration = getOAuthProviderConfiguration(process.env);
+
+for (const warning of oauthConfiguration.warnings) {
+  console.warn(`[auth] ${warning}`);
+}
 
 export const auth = betterAuth({
-  socialProviders: {
-    google: {
-      clientId: process.env.GOOGLE_CLIENT_ID as string,
-      clientSecret: process.env.GOOGLE_CLIENT_SECRET as string,
-    },
-    github: {
-      clientId: process.env.GITHUB_CLIENT_ID as string,
-      clientSecret: process.env.GITHUB_CLIENT_SECRET as string,
-    },
-  },
+  ...(oauthConfiguration.availableProviders.length > 0
+    ? { socialProviders: oauthConfiguration.socialProviders }
+    : {}),
   emailAndPassword: {
     enabled: true,
   },

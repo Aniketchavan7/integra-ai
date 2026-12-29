@@ -29,6 +29,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RetentionSettingsSection } from "@/modules/retention/ui/components/retention-settings-section";
 import { RiskAlertPreferencesCard } from "../components/risk-alert-preferences-card";
+import { WebhookSettingsSection } from "@/modules/webhooks/ui/components/webhook-settings-section";
 
 export interface SessionRecord {
   id: string;
@@ -428,6 +429,9 @@ export const SettingsView = ({
 
       {/* Meeting Retention & Deletion */}
       <RetentionSettingsSection />
+
+      {/* Outbound Webhook Subscriptions */}
+      <WebhookSettingsSection />
     </div>
   );
 };

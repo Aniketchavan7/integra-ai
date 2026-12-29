@@ -1,7 +1,8 @@
 import { and, asc, eq, gt, inArray } from "drizzle-orm";
-import { NonRetriableError } from "inngest";
+import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
+import { openaiModels } from "@/lib/openai-models";
 import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
 import { db } from "@/db";
 import {
@@ -23,6 +24,16 @@ import {
 } from "@/modules/retention/server/deletion-executor";
 import { createDrizzleDeletionStore } from "@/modules/retention/server/drizzle-store";
 import { createStreamAssetDeleter } from "@/modules/retention/server/stream-assets";
+import {
+  executeWebhookDelivery,
+  recoverStaleWebhookDeliveries,
+} from "@/modules/webhooks/server/delivery";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
+import { toPublicMeetingFailureReason } from "@/modules/webhooks/server/payload";
+import {
+  drizzleWebhookStore,
+  enqueueWebhookDeliveries,
+} from "@/modules/webhooks/server/production-store";
 
 import {
   fetchTranscriptText,
@@ -73,9 +84,10 @@ export const meetingsProcessing = inngest.createFunction(
       console.error("Meeting summary generation failed", {
         meetingId: event.data.event.data.meetingId,
         error: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
       });
 
-      await db
+      const [failedMeeting] = await db
         .update(meetings)
         .set({ status: "cancelled", summary: SUMMARY_FAILURE_MESSAGE })
         .where(
@@ -83,7 +95,17 @@ export const meetingsProcessing = inngest.createFunction(
             eq(meetings.id, event.data.event.data.meetingId),
             eq(meetings.status, "processing")
           )
-        );
+        )
+        .returning();
+
+      if (failedMeeting) {
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.failed",
+          meeting: failedMeeting,
+          idempotencyKey: `meeting.failed:${failedMeeting.id}:${event.data.event.id ?? "failure"}`,
+          failureReason: toPublicMeetingFailureReason(error),
+        });
+      }
     },
   },
   { event: "meetings/processing" },
@@ -176,7 +198,7 @@ export const meetingsProcessing = inngest.createFunction(
         meetingContext?.name ?? "",
         meetingContext?.agenda
       ),
-      model: openai({ model: "gpt-4o", apiKey: process.env.OPENAI_API_KEY }),
+      model: openai({ model: openaiModels.summary, apiKey: process.env.OPENAI_API_KEY }),
     });
 
     const { output } = await summarizer.run(
@@ -185,8 +207,8 @@ export const meetingsProcessing = inngest.createFunction(
     );
 
     const summaryText = (output[0] as TextMessage).content as string;
-    await step.run("save-summary", async () => {
-      await db
+    const completedMeeting = await step.run("save-summary", async () => {
+      const [updated] = await db
         .update(meetings)
         .set({
           summary: summaryText,
@@ -197,8 +219,20 @@ export const meetingsProcessing = inngest.createFunction(
             eq(meetings.id, event.data.meetingId),
             eq(meetings.status, "processing")
           )
-        );
+        )
+        .returning();
+      return updated ?? null;
     });
+
+    if (completedMeeting) {
+      await step.run("emit-meeting-completed-webhook", async () => {
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.completed",
+          meeting: completedMeeting,
+          idempotencyKey: `meeting.completed:${completedMeeting.id}:${event.id ?? "run"}`,
+        });
+      });
+    }
 
     // Decision register extraction runs only after the markdown summary is
     // saved, and every failure inside it is contained, so an AI or storage
@@ -209,7 +243,7 @@ export const meetingsProcessing = inngest.createFunction(
       const extractor = createAgent({
         name: "decision-extractor",
         system: decisionExtractorInstructions,
-        model: openai({ model: "gpt-4o", apiKey: process.env.OPENAI_API_KEY }),
+        model: openai({ model: openaiModels.decision, apiKey: process.env.OPENAI_API_KEY }),
       });
 
       return extractAndStoreDecisionItems({
@@ -610,6 +644,53 @@ export const meetingsRetentionUserSweep = inngest.createFunction(
         },
         policy
       );
+    });
+  }
+);
+
+export const deliverWebhook = inngest.createFunction(
+  {
+    id: "webhooks/deliver",
+    retries: 4,
+  },
+  { event: "webhooks/deliver" },
+  async ({ event }) => {
+    const deliveryId = event.data?.deliveryId;
+    if (typeof deliveryId !== "string" || !deliveryId) {
+      throw new NonRetriableError("Missing deliveryId");
+    }
+
+    const result = await executeWebhookDelivery(
+      { store: drizzleWebhookStore },
+      deliveryId
+    );
+
+    if (result.action === "retry") {
+      throw new RetryAfterError(result.errorMessage, result.delayMs);
+    }
+
+    if (result.action === "failed") {
+      throw new NonRetriableError(result.errorMessage);
+    }
+
+    return result;
+  }
+);
+
+export const recoverStaleWebhooks = inngest.createFunction(
+  {
+    id: "webhooks/recover-stale",
+  },
+  { cron: "*/5 * * * *" },
+  async () => {
+    return recoverStaleWebhookDeliveries({
+      store: drizzleWebhookStore,
+      enqueueDeliveries: enqueueWebhookDeliveries,
+      onError: (error) => {
+        console.error("Failed to recover stale webhook deliveries", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
     });
   }
 );

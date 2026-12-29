@@ -1,10 +1,12 @@
 import { serve } from "inngest/next";
 import { inngest } from "@/inngest/client";
 import {
+  deliverWebhook,
   meetingsDeletionProcessor,
   meetingsProcessing,
   meetingsRetentionSweep,
   meetingsRetentionUserSweep,
+  recoverStaleWebhooks,
 } from "@/inngest/functions";
 
 export const { GET, POST, PUT } = serve({
@@ -14,5 +16,7 @@ export const { GET, POST, PUT } = serve({
     meetingsDeletionProcessor,
     meetingsRetentionSweep,
     meetingsRetentionUserSweep,
+    deliverWebhook,
+    recoverStaleWebhooks,
   ],
 });

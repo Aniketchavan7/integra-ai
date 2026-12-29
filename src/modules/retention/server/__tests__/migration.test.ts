@@ -17,12 +17,8 @@ describe("SQL migrations, schema parity, and security invariants", () => {
     assert.equal(files.includes("0004_retention_deletion.sql"), false);
     assert.equal(files.includes("0004_media_access_policies.sql"), true);
     assert.equal(files.includes("0005_meeting_risks.sql"), true);
+    assert.equal(files.includes("0006_webhook_subscriptions.sql"), true);
     assert.equal(files.includes("0007_retention_deletion.sql"), true);
-    assert.equal(
-      files.some((f) => f.startsWith("0006_")),
-      false,
-      "0006 prefix must remain reserved for PR #288"
-    );
 
     for (const file of [
       "0000_add_agent_voice.sql",
@@ -33,6 +29,7 @@ describe("SQL migrations, schema parity, and security invariants", () => {
       "0003_meeting_tasks.sql",
       "0004_media_access_policies.sql",
       "0005_meeting_risks.sql",
+      "0006_webhook_subscriptions.sql",
       "0007_retention_deletion.sql",
     ]) {
       const sql = readWorkspaceFile(path.join("drizzle", file));

@@ -22,9 +22,11 @@ import {
 } from "@/db/schema";
 import { applyRetentionGuardedMediaWebhook } from "@/modules/retention/server/webhook-guard";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
+import { openaiModels } from "@/lib/openai-models";
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
+import { getAskAiHistory } from "@/lib/ask-ai-history";
 import { streamChat } from "@/lib/stream-chat";
 import { shouldEndCallAfterParticipantLeft } from "@/modules/call/server/participant-left";
 import { fetchTranscriptText, parseTranscript } from "@/modules/meetings/server/fetch-transcript";
@@ -34,6 +36,7 @@ import {
 } from "@/modules/meetings/server/media-access";
 import { buildMeetingAgentInstructions } from "@/modules/meetings/utils/build-meeting-agent-instructions";
 import { verifyWebhookApiKey } from "@/lib/webhook-auth";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
 
 const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
 // Keep transcript evidence conservative; roughly 3,000 tokens at typical English density.
@@ -73,7 +76,7 @@ async function loadTranscriptContext(transcriptUrl: string | null) {
       const remaining = MAX_TRANSCRIPT_CONTEXT_CHARS - context.length;
       if (remaining <= 0) break;
       if (line.length > remaining) {
-        context += `${line.slice(0, Math.max(0, remaining - 1))}Ã¢â‚¬Â¦`;
+        context += `${line.slice(0, Math.max(0, remaining - 1))}…`;
         break;
       }
       context += line;
@@ -222,6 +225,16 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         ),
         voice: existingAgent.voice || "alloy",
       });
+
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.started",
+        meeting: {
+          ...existingMeeting,
+          status: "active",
+          startedAt,
+        },
+        idempotencyKey: `meeting.started:${existingMeeting.id}:${eventId}`,
+      });
     } catch (error) {
       // Restore eligibility for a retry unless the meeting has already moved on.
       await db.update(meetings)
@@ -270,13 +283,22 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    await db
+    const [endedMeeting] = await db
       .update(meetings)
       .set({
         status: "processing",
         endedAt: new Date(),
       })
-      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")));
+      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")))
+      .returning();
+
+    if (endedMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.ended",
+        meeting: endedMeeting,
+        idempotencyKey: `meeting.ended:${endedMeeting.id}:${eventId}`,
+      });
+    }
   } else if (eventType === "call.transcription_ready") {
     const event = payload as CallTranscriptionReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -322,6 +344,18 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         },
       })
     );
+
+    const [webhookMeeting] = await db
+      .select()
+      .from(meetings)
+      .where(eq(meetings.id, guardResult.meetingId));
+    if (webhookMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.transcription_ready",
+        meeting: webhookMeeting,
+        idempotencyKey: `meeting.transcription_ready:${webhookMeeting.id}:${eventId}`,
+      });
+    }
   } else if (eventType === "call.recording_ready") {
     const event = payload as CallRecordingReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -356,6 +390,18 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         reason: guardResult.reason,
       });
     }
+
+    const [webhookMeeting] = await db
+      .select()
+      .from(meetings)
+      .where(eq(meetings.id, guardResult.meetingId));
+    if (webhookMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.recording_ready",
+        meeting: webhookMeeting,
+        idempotencyKey: `meeting.recording_ready:${webhookMeeting.id}:${eventId}`,
+      });
+    }
   } else if (eventType === "message.new") {
     const event = payload as MessageNewEvent;
 
@@ -363,7 +409,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     const channelId = event.channel_id;
     const text = event.message?.text;
 
-    if (!userId || !channelId || !text) {
+    if (!userId || !channelId || !event.message || !text) {
       return NextResponse.json(
         { error: "Missing required field" },
         { status: 400 }
@@ -428,13 +474,13 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       const channel = streamChat.channel("messaging", channelId);
       await channel.watch();
 
-      const previousMessages = channel.state.messages
-        .slice(-5)
-        .filter((msg) => msg.text && msg.text.trim() !== "")
-        .map<ChatCompletionMessageParam>((message) => ({
-          role: message.user?.id === existingAgent.id ? "assistant" : "user",
-          content: message.text || "",
-        }));
+      const previousMessages = getAskAiHistory(
+        channel.state.messages,
+        event.message.id
+      ).map<ChatCompletionMessageParam>((message) => ({
+        role: message.user?.id === existingAgent.id ? "assistant" : "user",
+        content: message.text || "",
+      }));
 
       const GPTResponse = await openaiClient.chat.completions.create({
         messages: [
@@ -450,7 +496,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
           ...previousMessages,
           { role: "user", content: text },
         ],
-        model: "gpt-4o",
+        model: openaiModels.chat,
       });
 
       const GPTResponseText = GPTResponse.choices[0].message.content;
