@@ -35,8 +35,10 @@ export const getOAuthProviderConfiguration = (
     clientId: string | undefined,
     clientSecret: string | undefined
   ) => {
-    const hasClientId = Boolean(clientId?.trim());
-    const hasClientSecret = Boolean(clientSecret?.trim());
+    const trimmedClientId = clientId?.trim();
+    const trimmedClientSecret = clientSecret?.trim();
+    const hasClientId = Boolean(trimmedClientId);
+    const hasClientSecret = Boolean(trimmedClientSecret);
 
     if (hasClientId !== hasClientSecret) {
       warnings.push(
@@ -45,10 +47,10 @@ export const getOAuthProviderConfiguration = (
       return;
     }
 
-    if (hasClientId && hasClientSecret && clientId && clientSecret) {
+    if (trimmedClientId && trimmedClientSecret) {
       socialProviders[provider] = {
-        clientId,
-        clientSecret,
+        clientId: trimmedClientId,
+        clientSecret: trimmedClientSecret,
       };
       availableProviders.push(provider);
     }
