@@ -19,6 +19,7 @@ import { Alert, AlertTitle } from "@/components/ui/alert";
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -30,7 +31,7 @@ const formSchema = z
   .object({
     name: z.string().min(1, { message: "Name is required" }),
     email: z.string().email(),
-    password: z.string().min(1, { message: "Password is required" }),
+    password: z.string().min(10, { message: "Password must be at least 10 characters" }),
     confirmPassword: z.string().min(1, { message: "Password is required" }),
   })
   .refine((data) => data.password === data.confirmPassword, {
@@ -153,6 +154,7 @@ export const SignUpView = ({ availableProviders }: SignUpViewProps) => {
                         <FormControl>
                           <Input type="password" placeholder="********" {...field} />
                         </FormControl>
+                        <FormDescription>Use at least 10 characters.</FormDescription>
                         <FormMessage />
                       </FormItem>
                     )}
