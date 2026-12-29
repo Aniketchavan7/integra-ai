@@ -168,7 +168,7 @@ npm install --legacy-peer-deps
 ### Run Tests
 
 The TypeScript unit tests use Node's built-in test runner with the repository's
-`tsx` development dependency. Use Node.js 20.13 or newer. After installing
+`tsx` development dependency. Use Node.js 22.22.0 or newer. After installing
 dependencies, run the full maintained `*.test.ts` suite with:
 
 ```bash
