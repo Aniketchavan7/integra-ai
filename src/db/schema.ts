@@ -437,6 +437,24 @@ export const riskAlertPreferences = pgTable(
   ]
 );
 
+export const piiRedactionPreferences = pgTable(
+  "pii_redaction_preferences",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    enabled: boolean("enabled").notNull().default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("pii_redaction_preferences_user_idx").on(table.userId),
+  ]
+);
+
 export const meetingRiskAlerts = pgTable(
   "meeting_risk_alerts",
   {

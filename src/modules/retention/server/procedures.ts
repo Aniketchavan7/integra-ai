@@ -12,6 +12,7 @@ import {
   meetingExportRequests,
   meetings,
   meetingTasks,
+  piiRedactionPreferences,
   retentionPolicies,
   user,
 } from "@/db/schema";
@@ -27,6 +28,7 @@ import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 import {
   deletionRequestIdSchema,
   exportRequestIdSchema,
+  piiRedactionPreferenceSchema,
   requestDeletionSchema,
   requestExportSchema,
   retentionPolicyUpsertSchema,
@@ -56,6 +58,7 @@ import {
   evaluateMeetingRetention,
   getDefaultRetentionPolicy,
 } from "./policy-logic";
+import { getPiiRedactionEnabledForUser } from "./pii-redaction-preferences";
 import { createStreamAssetDeleter } from "./stream-assets";
 
 async function getUserPolicyRow(
@@ -73,6 +76,34 @@ export const retentionRouter = createTRPCRouter({
   getPolicy: protectedProcedure.query(async ({ ctx }) => {
     return getUserPolicyRow(ctx.auth.user.id);
   }),
+
+  getPiiRedactionPreference: protectedProcedure.query(async ({ ctx }) => ({
+    enabled: await getPiiRedactionEnabledForUser(ctx.auth.user.id),
+  })),
+
+  updatePiiRedactionPreference: protectedProcedure
+    .input(piiRedactionPreferenceSchema)
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [saved] = await db
+        .insert(piiRedactionPreferences)
+        .values({
+          userId: ctx.auth.user.id,
+          enabled: input.enabled,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: piiRedactionPreferences.userId,
+          set: {
+            enabled: input.enabled,
+            updatedAt: now,
+          },
+        })
+        .returning({ enabled: piiRedactionPreferences.enabled });
+
+      return saved;
+    }),
 
   upsertPolicy: protectedProcedure
     .input(retentionPolicyUpsertSchema)
@@ -198,6 +229,7 @@ export const retentionRouter = createTRPCRouter({
     .input(requestExportSchema)
     .mutation(async ({ ctx, input }) => {
       const userId = ctx.auth.user.id;
+      const piiRedactionEnabled = await getPiiRedactionEnabledForUser(userId);
 
       const result = await createAndExecuteMeetingExport(
         {
@@ -394,6 +426,7 @@ export const retentionRouter = createTRPCRouter({
           includeDecisions: input.includeDecisions,
           includeTasks: input.includeTasks,
           includeRecordingUrl: input.includeRecordingUrl,
+          piiRedactionEnabled,
         }
       ).catch((error) => {
         if (error instanceof Error && error.message === "Meeting not found") {

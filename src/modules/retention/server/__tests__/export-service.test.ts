@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
@@ -13,6 +14,7 @@ function createExportHarness() {
   const audits: Array<{
     action: string;
     status: string;
+    targetMeetingName: string;
     details?: Record<string, unknown>;
   }> = [];
   let seq = 1;
@@ -107,7 +109,11 @@ function createExportHarness() {
       ];
     },
     async appendAudit(entry) {
-      audits.push({ action: entry.action, status: entry.status });
+      audits.push({
+        action: entry.action,
+        status: entry.status,
+        targetMeetingName: entry.targetMeetingName,
+      });
     },
     ...overrides,
   });
@@ -134,8 +140,16 @@ describe("meeting export service", () => {
     assert.ok(res.content?.includes("Launch onboarding v2"));
     assert.ok(res.content?.includes("Welcome to onboarding."));
     assert.deepEqual(audits, [
-      { action: "export_requested", status: "pending" },
-      { action: "export_completed", status: "success" },
+      {
+        action: "export_requested",
+        status: "pending",
+        targetMeetingName: "Customer Sync",
+      },
+      {
+        action: "export_completed",
+        status: "success",
+        targetMeetingName: "Customer Sync",
+      },
     ]);
   });
 
@@ -163,8 +177,16 @@ describe("meeting export service", () => {
     assert.equal(res.request.errorMessage, "Transcript URL returned 403");
     assert.equal(res.content, undefined);
     assert.deepEqual(audits, [
-      { action: "export_requested", status: "pending" },
-      { action: "export_failed", status: "failure" },
+      {
+        action: "export_requested",
+        status: "pending",
+        targetMeetingName: "Customer Sync",
+      },
+      {
+        action: "export_failed",
+        status: "failure",
+        targetMeetingName: "Customer Sync",
+      },
     ]);
   });
 
@@ -347,5 +369,165 @@ describe("meeting export service", () => {
     const auditErr = String(failureAudit.details?.error ?? "");
     assert.equal(auditErr.includes("secret-tok-123"), false);
     assert.equal(auditErr.includes("cdn.stream.example.com"), false);
+  });
+
+  it("redacts export content only when the user opted in and preserves source evidence", async () => {
+    const { audits, makeDeps } = createExportHarness();
+    const deps = makeDeps();
+    const getMeetingData = deps.getMeetingData;
+    deps.getMeetingData = async (meetingId, userId) => {
+      const source = await getMeetingData(meetingId, userId);
+      if (!source) return null;
+      return {
+        ...source,
+        meeting: {
+          ...source.meeting,
+          name: "Contact alex@example.com",
+        },
+      };
+    };
+    const rawTranscript = [
+      {
+        speaker: "Ada",
+        text: "Contact alex@example.com at 415-555-2671.",
+        start_ts: 1000,
+        stop_ts: 3000,
+      },
+    ];
+    const rawTranscriptJson = JSON.stringify(rawTranscript);
+    const rawTranscriptHash = createHash("sha256")
+      .update(rawTranscriptJson)
+      .digest("hex");
+    const rawSource = await deps.getMeetingData("mtg-1", "user-1");
+    assert.equal(rawSource?.meeting.name, "Contact alex@example.com");
+
+    const redacted = await createAndExecuteMeetingExport(
+      {
+        ...deps,
+        async fetchTranscript() {
+          return rawTranscript;
+        },
+      },
+      {
+        userId: "user-1",
+        meetingId: "mtg-1",
+        format: "json",
+        includeTranscript: true,
+        includeSummary: true,
+        includeDecisions: true,
+        includeTasks: true,
+        includeRecordingUrl: false,
+        piiRedactionEnabled: true,
+      }
+    );
+    const parsedRedacted = JSON.parse(redacted.content!);
+
+    assert.equal(
+      parsedRedacted.transcript[0].text,
+      "Contact [REDACTED_EMAIL] at [REDACTED_PHONE]."
+    );
+    assert.equal(parsedRedacted.meeting.name, "Contact [REDACTED_EMAIL]");
+    assert.equal(
+      redacted.request.targetMeetingName,
+      "Contact [REDACTED_EMAIL]"
+    );
+    assert.equal(redacted.filename, "contact-redacted-email-export.json");
+    assert.equal(parsedRedacted.transcript[0].speaker, "Ada");
+    assert.equal(
+      rawTranscript[0].text,
+      "Contact alex@example.com at 415-555-2671."
+    );
+    assert.equal(
+      createHash("sha256").update(JSON.stringify(rawTranscript)).digest("hex"),
+      rawTranscriptHash
+    );
+
+    for (const piiRedactionEnabled of [undefined, false]) {
+      const unchanged = await createAndExecuteMeetingExport(
+        {
+          ...deps,
+          async fetchTranscript() {
+            return rawTranscript;
+          },
+        },
+        {
+          userId: "user-1",
+          meetingId: "mtg-1",
+          format: "json",
+          includeTranscript: true,
+          includeSummary: true,
+          includeDecisions: true,
+          includeTasks: true,
+          includeRecordingUrl: false,
+          piiRedactionEnabled,
+        }
+      );
+      const parsedUnchanged = JSON.parse(unchanged.content!);
+      assert.equal(
+        parsedUnchanged.transcript[0].text,
+        "Contact alex@example.com at 415-555-2671."
+      );
+      assert.equal(parsedUnchanged.meeting.name, "Contact alex@example.com");
+      assert.equal(
+        unchanged.request.targetMeetingName,
+        "Contact alex@example.com"
+      );
+    }
+
+    assert.deepEqual(
+      audits.map((audit) => audit.targetMeetingName),
+      [
+        "Contact [REDACTED_EMAIL]",
+        "Contact [REDACTED_EMAIL]",
+        "Contact alex@example.com",
+        "Contact alex@example.com",
+        "Contact alex@example.com",
+        "Contact alex@example.com",
+      ]
+    );
+    assert.equal(rawSource?.meeting.name, "Contact alex@example.com");
+  });
+
+  it("keeps opted-in meeting names redacted in failed export and audit records", async () => {
+    const { audits, makeDeps } = createExportHarness();
+    const sourceDeps = makeDeps();
+    const deps = makeDeps({
+      async getMeetingData(meetingId, userId) {
+        const source = await sourceDeps.getMeetingData(meetingId, userId);
+        if (!source) return null;
+        return {
+          ...source,
+          meeting: {
+            ...source.meeting,
+            name: "Contact alex@example.com",
+          },
+        };
+      },
+      async fetchTranscript() {
+        throw new Error("Transcript fetch failed");
+      },
+    });
+
+    const result = await createAndExecuteMeetingExport(deps, {
+      userId: "user-1",
+      meetingId: "mtg-1",
+      format: "json",
+      includeTranscript: true,
+      includeSummary: true,
+      includeDecisions: true,
+      includeTasks: true,
+      includeRecordingUrl: false,
+      piiRedactionEnabled: true,
+    });
+
+    assert.equal(result.request.status, "failed");
+    assert.equal(
+      result.request.targetMeetingName,
+      "Contact [REDACTED_EMAIL]"
+    );
+    assert.deepEqual(
+      audits.map((audit) => audit.targetMeetingName),
+      ["Contact [REDACTED_EMAIL]", "Contact [REDACTED_EMAIL]"]
+    );
   });
 });
