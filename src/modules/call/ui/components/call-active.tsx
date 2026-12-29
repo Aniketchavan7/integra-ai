@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
@@ -56,7 +56,11 @@ function isEditableTarget(target: EventTarget | null): boolean {
   const tag = target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (target.isContentEditable) return true;
-  return Boolean(target.closest("[contenteditable='true']"));
+  return Boolean(
+    target.closest(
+      "[contenteditable='true'], [role='combobox'], [role='listbox']"
+    )
+  );
 }
 
 const CALL_SHORTCUTS: ReadonlyArray<{ keys: string; description: string }> = [
@@ -89,6 +93,7 @@ export const CallActive = ({
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [shortcutAnnouncement, setShortcutAnnouncement] = useState("");
   const [captions, setCaptions] = useState<LiveCaption[]>([]);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
   const seenCaptionKeys = useRef(new Set<string>());
   const mountedAt = useRef(Date.now());
 
@@ -167,13 +172,21 @@ export const CallActive = ({
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.repeat) return;
       if (isEditableTarget(event.target)) return;
 
       if (event.key === "?") {
         event.preventDefault();
-        setShortcutsOpen((open) => !open);
+        setShortcutsOpen((open) => {
+          if (!open && document.activeElement instanceof HTMLElement) {
+            lastFocusedRef.current = document.activeElement;
+          }
+          return !open;
+        });
         return;
       }
+
+      if (shortcutsOpen) return;
 
       if (event.key.toLowerCase() === "c") {
         event.preventDefault();
@@ -203,7 +216,7 @@ export const CallActive = ({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [call]);
+  }, [call, shortcutsOpen]);
 
   const agentParticipant = participants.find(
     (participant) => participant.userId === agentId
@@ -310,7 +323,12 @@ export const CallActive = ({
             type="button"
             aria-label="Show keyboard shortcuts"
             title="Keyboard shortcuts (?)"
-            onClick={() => setShortcutsOpen(true)}
+            onClick={() => {
+              if (document.activeElement instanceof HTMLElement) {
+                lastFocusedRef.current = document.activeElement;
+              }
+              setShortcutsOpen(true);
+            }}
             className="inline-flex items-center justify-center rounded-full border border-white/10 bg-white/5 p-1.5 text-white/90 transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
           >
             <KeyboardIcon className="size-3.5" aria-hidden="true" />
@@ -321,7 +339,15 @@ export const CallActive = ({
             aria-live="polite"
             aria-atomic="true"
           >
-            {shortcutAnnouncement || `${agentName} is ${agentStatus}`}
+            {agentName} is {agentStatus}
+          </span>
+          <span
+            className="sr-only"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {shortcutAnnouncement}
           </span>
         </div>
       </div>
@@ -343,7 +369,13 @@ export const CallActive = ({
       </div>
 
       <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen}>
-        <DialogContent className="sm:max-w-md">
+        <DialogContent
+          className="sm:max-w-md"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            lastFocusedRef.current?.focus();
+          }}
+        >
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <KeyboardIcon className="size-4" aria-hidden="true" />

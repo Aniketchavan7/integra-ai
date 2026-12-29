@@ -39,7 +39,9 @@ interface Props {
   currentTimeMs?: number | null;
   onTimestampClick?: (timestampMs: number) => void;
   hasTranscript?: boolean;
-  searchFocusRequest?: number;
+  pendingSearchFocus?: boolean;
+  onSearchFocused?: () => void;
+  shortcutsDisabled?: boolean;
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -47,7 +49,11 @@ function isEditableElement(target: EventTarget | null): boolean {
   const tag = target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (target.isContentEditable) return true;
-  return Boolean(target.closest("[contenteditable='true']"));
+  return Boolean(
+    target.closest(
+      "[contenteditable='true'], [role='combobox'], [role='listbox']"
+    )
+  );
 }
 
 export const Transcript = ({
@@ -55,7 +61,9 @@ export const Transcript = ({
   currentTimeMs = null,
   onTimestampClick,
   hasTranscript,
-  searchFocusRequest = 0,
+  pendingSearchFocus = false,
+  onSearchFocused,
+  shortcutsDisabled = false,
 }: Props) => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
@@ -204,17 +212,28 @@ export const Transcript = ({
   }, [activeSegmentIndex, activeSegmentMatchesFilters, autoScrollEnabled]);
 
   useEffect(() => {
-    if (searchFocusRequest > 0) {
-      searchInputRef.current?.focus();
+    if (!pendingSearchFocus) return;
+    if (isPending) return;
+
+    if (isError || !data || data.length === 0) {
+      onSearchFocused?.();
+      return;
     }
-  }, [searchFocusRequest]);
+
+    if (searchInputRef.current) {
+      searchInputRef.current.focus();
+      onSearchFocused?.();
+    }
+  }, [data, isError, isPending, onSearchFocused, pendingSearchFocus]);
 
   useEffect(() => {
     setFocusedSegmentPos(-1);
   }, [normalizedSearchQuery, selectedSpeakerId]);
 
   useEffect(() => {
-    if (isPending || isError || filteredData.length === 0) return;
+    if (shortcutsDisabled || isPending || isError || filteredData.length === 0) {
+      return;
+    }
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -247,7 +266,7 @@ export const Transcript = ({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [filteredData, isError, isPending]);
+  }, [filteredData, isError, isPending, shortcutsDisabled]);
 
   return (
     <div className="bg-white rounded-lg border px-4 py-5 flex flex-col gap-y-4 w-full">

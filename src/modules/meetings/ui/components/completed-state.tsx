@@ -67,7 +67,11 @@ function isEditableTarget(target: EventTarget | null): boolean {
   const tag = target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (target.isContentEditable) return true;
-  return Boolean(target.closest("[contenteditable='true']"));
+  return Boolean(
+    target.closest(
+      "[contenteditable='true'], [role='combobox'], [role='listbox']"
+    )
+  );
 }
 
 const SHORTCUT_ITEMS: ReadonlyArray<{ keys: string; description: string }> = [
@@ -86,8 +90,9 @@ export const CompletedState = ({ data }: Props) => {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState("summary");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [searchFocusRequest, setSearchFocusRequest] = useState(0);
+  const [pendingSearchFocus, setPendingSearchFocus] = useState(false);
   const [currentTimeMs, setCurrentTimeMs] = useState<number | null>(null);
+  const lastShortcutsOpenerRef = useRef<HTMLElement | null>(null);
   const [signedRecordingUrl, setSignedRecordingUrl] = useState<string | null>(
     null
   );
@@ -104,18 +109,26 @@ export const CompletedState = ({ data }: Props) => {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.repeat) return;
       if (isEditableTarget(event.target)) return;
 
       if (event.key === "?") {
         event.preventDefault();
-        setShortcutsOpen((open) => !open);
+        setShortcutsOpen((open) => {
+          if (!open && document.activeElement instanceof HTMLElement) {
+            lastShortcutsOpenerRef.current = document.activeElement;
+          }
+          return !open;
+        });
         return;
       }
+
+      if (shortcutsOpen) return;
 
       if (event.key === "/" && !data.transcriptPurgedAt) {
         event.preventDefault();
         setActiveTab("transcript");
-        setSearchFocusRequest((count) => count + 1);
+        setPendingSearchFocus(true);
         return;
       }
 
@@ -138,7 +151,11 @@ export const CompletedState = ({ data }: Props) => {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [data.agent, data.transcriptPurgedAt]);
+  }, [data.agent, data.transcriptPurgedAt, shortcutsOpen]);
+
+  const handleSearchFocused = useCallback(() => {
+    setPendingSearchFocus(false);
+  }, []);
 
   const openRisksQuery = useQuery(
     trpc.meetings.getRisks.queryOptions({
@@ -479,7 +496,12 @@ export const CompletedState = ({ data }: Props) => {
             variant="ghost"
             size="icon"
             className="shrink-0 size-8"
-            onClick={() => setShortcutsOpen(true)}
+            onClick={() => {
+              if (document.activeElement instanceof HTMLElement) {
+                lastShortcutsOpenerRef.current = document.activeElement;
+              }
+              setShortcutsOpen(true);
+            }}
             aria-label="Show keyboard shortcuts"
             title="Keyboard shortcuts (?)"
           >
@@ -524,7 +546,9 @@ export const CompletedState = ({ data }: Props) => {
               currentTimeMs={currentTimeMs}
               onTimestampClick={handleTimestampClick}
               hasTranscript={data.hasTranscript}
-              searchFocusRequest={searchFocusRequest}
+              pendingSearchFocus={pendingSearchFocus}
+              onSearchFocused={handleSearchFocused}
+              shortcutsDisabled={shortcutsOpen}
             />
           )}
         </TabsContent>
@@ -732,7 +756,13 @@ export const CompletedState = ({ data }: Props) => {
       </Tabs>
 
       <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen}>
-        <DialogContent className="sm:max-w-md">
+        <DialogContent
+          className="sm:max-w-md"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            lastShortcutsOpenerRef.current?.focus();
+          }}
+        >
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <KeyboardIcon className="size-4" aria-hidden="true" />
