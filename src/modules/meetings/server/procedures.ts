@@ -32,6 +32,10 @@ import {
   user,
 } from "@/db/schema";
 import { containsPattern } from "@/lib/like-pattern";
+import {
+  createDrizzleManualDeletionDeps,
+  requestManualMeetingDeletion,
+} from "@/modules/retention/server/manual-deletion";
 import { streamVideo } from "@/lib/stream-video";
 import { generateAvatarUri } from "@/lib/avatar";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
@@ -989,31 +993,49 @@ export const meetingsRouter = createTRPCRouter({
       return redactMeetingMediaFields(cancelledMeeting);
     }),
   remove: protectedProcedure
-    .input(z.object({ id: z.string() }))
+    .input(
+      z.object({
+        id: z.string().min(1),
+        confirmPermanentDelete: z.boolean().optional(),
+        reason: z.string().trim().max(500).optional(),
+      })
+    )
     .mutation(async ({ ctx, input }) => {
-      const [removedMeeting] = await db
-        .delete(meetings)
-        .where(
-          and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
-        )
-        .returning();
+      const { meeting, request } = await requestManualMeetingDeletion(
+        createDrizzleManualDeletionDeps(),
+        {
+          userId: ctx.auth.user.id,
+          meetingId: input.id,
+          scope: "meeting",
+          reason: input.reason,
+          executeImmediately: true,
+          confirmPermanentDelete: input.confirmPermanentDelete,
+          via: "meetings.remove",
+        }
+      );
 
-      if (!removedMeeting) {
+      if (request.status !== "completed") {
+        const isLegalHold = Boolean(
+          request.lastError?.toLowerCase().includes("legal hold")
+        );
         throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Meeting not found",
+          code: isLegalHold ? "PRECONDITION_FAILED" : "INTERNAL_SERVER_ERROR",
+          message:
+            request.lastError ||
+            "Meeting deletion failed partway through. Retry from Settings > Retention & Deletion.",
         });
       }
+
       await emitMeetingWebhookEvent({
         eventType: "meeting.deleted",
-        meeting: removedMeeting,
+        meeting,
         idempotencyKey: buildMeetingWebhookIdempotencyKey({
           eventType: "meeting.deleted",
-          meeting: removedMeeting,
+          meeting,
         }),
       });
 
-      return redactMeetingMediaFields(removedMeeting);
+      return redactMeetingMediaFields(meeting);
     }),
   update: protectedProcedure
     .input(meetingsUpdateSchema)
@@ -1186,6 +1208,12 @@ export const meetingsRouter = createTRPCRouter({
               summary: sql`null::text`.as("summary"),
               createdAt: sql`now()`.as("created_at"),
               updatedAt: sql`now()`.as("updated_at"),
+              legalHold: sql`false`.as("legal_hold"),
+              legalHoldReason: sql`null::text`.as("legal_hold_reason"),
+              legalHoldSetAt: sql`null::timestamp`.as("legal_hold_set_at"),
+              transcriptPurgedAt: sql`null::timestamp`.as("transcript_purged_at"),
+              recordingPurgedAt: sql`null::timestamp`.as("recording_purged_at"),
+              redactedAt: sql`null::timestamp`.as("redacted_at"),
             })
             .from(agents)
             .where(and(
