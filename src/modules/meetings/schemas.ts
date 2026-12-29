@@ -60,3 +60,25 @@ export const meetingsGetManySchema = z
     message: REVERSED_DATE_RANGE_MESSAGE,
     path: ["from"],
   });
+
+export const MAX_BULK_MEETING_IDS = 100;
+
+export const bulkCancelMeetingsSchema = z.object({
+  ids: z
+    .array(z.string().trim().min(1, { message: "Meeting ID cannot be empty" }))
+    .min(1, { message: "Select at least one meeting" })
+    .max(MAX_BULK_MEETING_IDS, {
+      message: `Select at most ${MAX_BULK_MEETING_IDS} meetings per batch`,
+    }),
+});
+
+export const bulkDeleteMeetingsSchema = z.object({
+  ids: z
+    .array(z.string().trim().min(1, { message: "Meeting ID cannot be empty" }))
+    .min(1, { message: "Select at least one meeting" })
+    .max(MAX_BULK_MEETING_IDS, {
+      message: `Select at most ${MAX_BULK_MEETING_IDS} meetings per batch`,
+    }),
+  confirmPermanentDelete: z.boolean().optional(),
+  reason: z.string().trim().max(500).optional(),
+});
