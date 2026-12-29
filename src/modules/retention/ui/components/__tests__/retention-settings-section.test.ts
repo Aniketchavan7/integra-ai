@@ -94,6 +94,7 @@ const cases = [
   {
     name: "preview",
     title: "Unable to load retention sweep preview",
+    message: "The number of meetings affected by the next sweep could not be loaded. Please try again.",
     loading: "Loading retention sweep preview...",
     empty: "0 meeting(s) currently meet",
     emptyData: { eligibleCount: 0, legalHoldCount: 0 },
@@ -103,6 +104,7 @@ const cases = [
   {
     name: "requests",
     title: "Unable to load deletion requests",
+    message: "Some deletion requests may still be pending. Please try again.",
     loading: "Loading deletion requests...",
     empty: "No deletion requests recorded yet.",
     emptyData: [],
@@ -112,6 +114,7 @@ const cases = [
   {
     name: "exports",
     title: "Unable to load export requests",
+    message: "Some exports may still be in progress. Please try again.",
     loading: "Loading export requests...",
     empty: "No export requests yet.",
     emptyData: [],
@@ -138,20 +141,27 @@ for (const c of cases) {
 
     it("shows an error with Retry instead of the empty state", async () => {
       const html = await renderSection({
-        [c.name]: { error: new Error("Example outage") },
+        [c.name]: { error: new Error("Example internal detail") },
       });
       assert.ok(html.includes(c.title));
-      assert.ok(html.includes("Example outage"));
+      assert.ok(html.includes(c.message));
       assert.match(html, /Retry<\/button>/);
       assert.ok(!html.includes(c.empty));
       assert.ok(!html.includes(c.loading));
+    });
+
+    it("does not show the server's error message", async () => {
+      const html = await renderSection({
+        [c.name]: { error: new Error("Example internal detail") },
+      });
+      assert.ok(!html.includes("Example internal detail"));
     });
 
     it("keeps loaded data visible while retrying a failed refresh", async () => {
       const html = await renderSection({
         [c.name]: {
           data: c.loadedData,
-          error: new Error("Example outage"),
+          error: new Error("Example internal detail"),
           fetching: true,
         },
       });

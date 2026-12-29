@@ -101,6 +101,7 @@ const STEP_LABELS: Record<keyof DeletionStepStates, string> = {
 
 interface QueryErrorAlertProps {
   title: string;
+  /** Fixed text only: server error messages can contain internal details. */
   message: string;
   isRetrying: boolean;
   onRetry: () => void;
@@ -500,10 +501,7 @@ export const RetentionSettingsSection = () => {
             {previewQuery.isError && (
               <QueryErrorAlert
                 title="Unable to load retention sweep preview"
-                message={
-                  previewQuery.error.message ||
-                  "The number of meetings affected by the next sweep could not be loaded."
-                }
+                message="The number of meetings affected by the next sweep could not be loaded. Please try again."
                 isRetrying={previewQuery.isFetching}
                 onRetry={() => void previewQuery.refetch()}
               />
@@ -573,10 +571,7 @@ export const RetentionSettingsSection = () => {
           {requestsQuery.isError && (
             <QueryErrorAlert
               title="Unable to load deletion requests"
-              message={
-                requestsQuery.error.message ||
-                "Deletion requests could not be loaded. Some may still be pending."
-              }
+              message="Some deletion requests may still be pending. Please try again."
               isRetrying={requestsQuery.isFetching}
               onRetry={() => void requestsQuery.refetch()}
             />
@@ -698,10 +693,7 @@ export const RetentionSettingsSection = () => {
           {exportsQuery.isError && (
             <QueryErrorAlert
               title="Unable to load export requests"
-              message={
-                exportsQuery.error.message ||
-                "Export requests could not be loaded. Some may still be in progress."
-              }
+              message="Some exports may still be in progress. Please try again."
               isRetrying={exportsQuery.isFetching}
               onRetry={() => void exportsQuery.refetch()}
             />
