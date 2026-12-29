@@ -2,10 +2,12 @@ import { eq } from "drizzle-orm";
 
 import { db } from "@/db";
 import { meetingAccessPolicies } from "@/db/schema";
+import { redactPiiText } from "@/lib/pii-redaction";
 import {
   resolveEffectiveMediaPolicy,
   type MeetingMediaPolicy,
 } from "@/modules/meetings/server/media-access";
+import { getPiiRedactionEnabledForUser } from "@/modules/retention/server/pii-redaction-preferences";
 
 import type { WebhookEventType } from "../schemas";
 import { publishWebhookEvent } from "./delivery";
@@ -128,6 +130,7 @@ export function applyMediaPolicyToMeetingWebhookData(params: {
   meeting: MeetingWebhookSubject;
   policy: MeetingMediaPolicy;
   failureReason?: unknown;
+  piiRedactionEnabled?: boolean;
 }): Record<string, unknown> {
   const { eventType, meeting, policy } = params;
   const mediaRevoked = policy.revokedAt !== null;
@@ -142,17 +145,24 @@ export function applyMediaPolicyToMeetingWebhookData(params: {
 
   const hasTranscript = Boolean(meeting.transcriptUrl);
   const rawTranscriptUrl = meeting.transcriptUrl ?? null;
+  const summary =
+    eventType === "meeting.completed" ? (meeting.summary ?? null) : null;
 
   return {
     meetingId: meeting.id,
-    name: meeting.name,
+    name: params.piiRedactionEnabled
+      ? redactPiiText(meeting.name)
+      : meeting.name,
     status: meeting.status,
     agentId: meeting.agentId,
     scheduledAt: toIsoString(meeting.scheduledAt),
     startedAt: toIsoString(meeting.startedAt),
     endedAt: toIsoString(meeting.endedAt),
     hasSummary: Boolean(meeting.summary),
-    summary: eventType === "meeting.completed" ? (meeting.summary ?? null) : null,
+    summary:
+      params.piiRedactionEnabled && summary !== null
+        ? redactPiiText(summary)
+        : summary,
     hasRecording,
     recordingUrl: recordingAllowed ? rawRecordingUrl : null,
     recordingRedacted: hasRecording && !recordingAllowed,
@@ -165,6 +175,21 @@ export function applyMediaPolicyToMeetingWebhookData(params: {
       eventType === "meeting.failed"
         ? toPublicMeetingFailureReason(params.failureReason)
         : null,
+  };
+}
+
+export function applyPiiRedactionToTaskWebhookData(
+  task: Pick<TaskWebhookSubject, "title" | "description">,
+  enabled: boolean
+): { title: string; description: string | null } {
+  return {
+    title: enabled ? redactPiiText(task.title) : task.title,
+    description:
+      task.description == null
+        ? null
+        : enabled
+          ? redactPiiText(task.description)
+          : task.description,
   };
 }
 
@@ -183,22 +208,32 @@ export async function emitMeetingWebhookEvent(params: {
   try {
     const policy =
       params.mediaPolicy ?? (await loadMeetingMediaPolicy(meeting.id));
+    let piiRedactionEnabled = false;
+    try {
+      piiRedactionEnabled = await getPiiRedactionEnabledForUser(meeting.userId);
+    } catch {
+      piiRedactionEnabled = true;
+      console.error(
+        "Could not load PII redaction preference; applying redaction to outbound meeting webhook",
+        { eventType, meetingId: meeting.id }
+      );
+    }
     const data = applyMediaPolicyToMeetingWebhookData({
       eventType,
       meeting,
       policy,
       failureReason: params.failureReason,
+      piiRedactionEnabled,
     });
 
     await publishWebhookEvent(
       {
         store: drizzleWebhookStore,
         enqueueDeliveries: enqueueWebhookDeliveries,
-        onEnqueueError: (error) => {
+        onEnqueueError: () => {
           console.error("Failed to enqueue outbound meeting webhook deliveries", {
             eventType,
             meetingId: meeting.id,
-            error: error instanceof Error ? error.message : String(error),
           });
         },
       },
@@ -211,11 +246,10 @@ export async function emitMeetingWebhookEvent(params: {
         data,
       }
     );
-  } catch (error) {
+  } catch {
     console.error("Failed to publish outbound meeting webhook event", {
       eventType,
       meetingId: meeting.id,
-      error: error instanceof Error ? error.message : String(error),
     });
   }
 }
@@ -231,15 +265,29 @@ export async function emitTaskWebhookEvent(params: {
     buildTaskWebhookIdempotencyKey({ eventType, task });
 
   try {
+    let piiRedactionEnabled = false;
+    try {
+      piiRedactionEnabled = await getPiiRedactionEnabledForUser(task.ownerId);
+    } catch {
+      piiRedactionEnabled = true;
+      console.error(
+        "Could not load PII redaction preference; applying redaction to outbound task webhook",
+        { eventType, taskId: task.id }
+      );
+    }
+    const redactedTaskFields = applyPiiRedactionToTaskWebhookData(
+      task,
+      piiRedactionEnabled
+    );
+
     await publishWebhookEvent(
       {
         store: drizzleWebhookStore,
         enqueueDeliveries: enqueueWebhookDeliveries,
-        onEnqueueError: (error) => {
+        onEnqueueError: () => {
           console.error("Failed to enqueue outbound task webhook deliveries", {
             eventType,
             taskId: task.id,
-            error: error instanceof Error ? error.message : String(error),
           });
         },
       },
@@ -252,8 +300,8 @@ export async function emitTaskWebhookEvent(params: {
         data: {
           taskId: task.id,
           meetingId: task.meetingId,
-          title: task.title,
-          description: task.description ?? null,
+          title: redactedTaskFields.title,
+          description: redactedTaskFields.description,
           status: task.status,
           priority: task.priority,
           assigneeId: task.assigneeId ?? null,
@@ -262,11 +310,10 @@ export async function emitTaskWebhookEvent(params: {
         },
       }
     );
-  } catch (error) {
+  } catch {
     console.error("Failed to publish outbound task webhook event", {
       eventType,
       taskId: task.id,
-      error: error instanceof Error ? error.message : String(error),
     });
   }
 }

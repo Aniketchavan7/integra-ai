@@ -1,3 +1,4 @@
+import { redactPiiText } from "@/lib/pii-redaction";
 import {
   evaluateMediaAccess,
   redactSignedUrlsInText,
@@ -121,6 +122,51 @@ function sanitizeExportFilename(name: string, ext: string): string {
   return `${slug || "meeting"}-export.${ext}`;
 }
 
+function redactExportPayload(payload: MeetingExportPayload): MeetingExportPayload {
+  return {
+    ...payload,
+    meeting: {
+      ...payload.meeting,
+      name: redactPiiText(payload.meeting.name),
+      agenda:
+        payload.meeting.agenda === null
+          ? null
+          : redactPiiText(payload.meeting.agenda),
+      legalHoldReason:
+        payload.meeting.legalHoldReason === null
+          ? null
+          : redactPiiText(payload.meeting.legalHoldReason),
+    },
+    summary: payload.summary === null ? null : redactPiiText(payload.summary),
+    transcript:
+      payload.transcript?.map((segment) => ({
+        ...segment,
+        speaker: redactPiiText(segment.speaker),
+        text: redactPiiText(segment.text),
+      })) ?? null,
+    decisions: payload.decisions.map((decision) => ({
+      ...decision,
+      text: redactPiiText(decision.text),
+      ownerName:
+        decision.ownerName === null
+          ? null
+          : redactPiiText(decision.ownerName),
+      sourceEvidence:
+        decision.sourceEvidence === null
+          ? null
+          : redactPiiText(decision.sourceEvidence),
+    })),
+    tasks: payload.tasks.map((task) => ({
+      ...task,
+      title: redactPiiText(task.title),
+      description:
+        task.description === null
+          ? null
+          : redactPiiText(task.description),
+    })),
+  };
+}
+
 export async function createAndExecuteMeetingExport(
   deps: ExportServiceDeps,
   input: {
@@ -132,6 +178,7 @@ export async function createAndExecuteMeetingExport(
     includeDecisions: boolean;
     includeTasks: boolean;
     includeRecordingUrl: boolean;
+    piiRedactionEnabled?: boolean;
   }
 ): Promise<ExecuteExportResult> {
   const source = await deps.getMeetingData(input.meetingId, input.userId);
@@ -139,11 +186,14 @@ export async function createAndExecuteMeetingExport(
     throw new Error("Meeting not found");
   }
 
+  const storedMeetingName = input.piiRedactionEnabled
+    ? redactPiiText(source.meeting.name)
+    : source.meeting.name;
   const now = (deps.now ?? (() => new Date()))();
   const created = await deps.createRequest({
     userId: input.userId,
     meetingId: source.meeting.id,
-    meetingName: source.meeting.name,
+    meetingName: storedMeetingName,
     format: input.format,
     includeTranscript: input.includeTranscript,
     includeSummary: input.includeSummary,
@@ -157,7 +207,7 @@ export async function createAndExecuteMeetingExport(
     actorId: input.userId,
     meetingId: source.meeting.id,
     targetMeetingId: source.meeting.id,
-    targetMeetingName: source.meeting.name,
+    targetMeetingName: storedMeetingName,
     exportRequestId: created.id,
     action: "export_requested",
     status: "pending",
@@ -239,11 +289,14 @@ export async function createAndExecuteMeetingExport(
       decisions: input.includeDecisions ? source.decisions : [],
       tasks: input.includeTasks ? source.tasks : [],
     };
+    const exportPayload = input.piiRedactionEnabled
+      ? redactExportPayload(payload)
+      : payload;
 
     const content =
       input.format === "markdown"
-        ? formatMeetingExportMarkdown(payload)
-        : JSON.stringify(payload, null, 2);
+        ? formatMeetingExportMarkdown(exportPayload)
+        : JSON.stringify(exportPayload, null, 2);
 
     const completed = await deps.updateRequest(processing.id, input.userId, {
       status: "completed",
@@ -256,7 +309,7 @@ export async function createAndExecuteMeetingExport(
       actorId: input.userId,
       meetingId: source.meeting.id,
       targetMeetingId: source.meeting.id,
-      targetMeetingName: source.meeting.name,
+      targetMeetingName: storedMeetingName,
       exportRequestId: completed.id,
       action: "export_completed",
       status: "success",
@@ -267,7 +320,7 @@ export async function createAndExecuteMeetingExport(
       request: completed,
       content,
       filename: sanitizeExportFilename(
-        source.meeting.name,
+        storedMeetingName,
         input.format === "markdown" ? "md" : "json"
       ),
       mimeType:
@@ -279,7 +332,7 @@ export async function createAndExecuteMeetingExport(
     const rawMessage =
       error instanceof Error ? error.message : "Failed to generate export";
     const message =
-      redactSignedUrlsInText(rawMessage).slice(0, 240) ||
+      redactPiiText(redactSignedUrlsInText(rawMessage)).slice(0, 240) ||
       "Failed to generate export";
     const failed = await deps.updateRequest(processing.id, input.userId, {
       status: "failed",
@@ -291,7 +344,7 @@ export async function createAndExecuteMeetingExport(
       actorId: input.userId,
       meetingId: source.meeting.id,
       targetMeetingId: source.meeting.id,
-      targetMeetingName: source.meeting.name,
+      targetMeetingName: storedMeetingName,
       exportRequestId: failed.id,
       action: "export_failed",
       status: "failure",

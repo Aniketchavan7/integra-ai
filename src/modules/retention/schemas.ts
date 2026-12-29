@@ -42,6 +42,10 @@ export const retentionPolicyUpsertSchema = z
     }
   });
 
+export const piiRedactionPreferenceSchema = z.object({
+  enabled: z.boolean(),
+});
+
 export const setLegalHoldSchema = z.object({
   meetingId: z.string().trim().min(1, { message: "Meeting ID is required" }),
   legalHold: z.boolean(),
