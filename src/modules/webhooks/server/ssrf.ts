@@ -1,4 +1,5 @@
 import dns from "node:dns/promises";
+import type { IncomingMessage } from "node:http";
 import https from "node:https";
 import net from "node:net";
 import type { LookupAddress, LookupOptions } from "node:dns";
@@ -57,6 +58,8 @@ const BLOCKED_HOSTNAME_SUFFIXES = [
   ".localdomain",
   ".arpa",
 ];
+
+export const APPROVED_HTTPS_PORTS: ReadonlySet<number> = new Set([443]);
 
 function stripBracketsAndZone(rawHost: string): {
   host: string;
@@ -244,7 +247,10 @@ export function isBlockedHostname(hostname: string): boolean {
   );
 }
 
-export function parseAndValidateWebhookUrl(rawUrl: string): URL {
+export function parseAndValidateWebhookUrl(
+  rawUrl: string,
+  options?: { allowedPorts?: ReadonlySet<number> }
+): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -258,6 +264,14 @@ export function parseAndValidateWebhookUrl(rawUrl: string): URL {
 
   if (parsed.username !== "" || parsed.password !== "") {
     throw new SSRFError("Webhook URL must not contain embedded credentials");
+  }
+
+  const allowedPorts = options?.allowedPorts ?? APPROVED_HTTPS_PORTS;
+  const effectivePort = parsed.port ? Number(parsed.port) : 443;
+  if (!Number.isInteger(effectivePort) || !allowedPorts.has(effectivePort)) {
+    throw new SSRFError(
+      `Webhook URL port ${parsed.port || effectivePort} is not permitted`
+    );
   }
 
   const { host, hasZoneId } = stripBracketsAndZone(parsed.hostname);
@@ -329,87 +343,147 @@ export async function validateWebhookEndpointUrl(
   return { url, resolvedIps };
 }
 
-const defaultHttpsTransport: HttpsTransportFn = ({
-  url,
-  pinnedAddress,
-  headers,
-  body,
-  timeoutMs,
-  maxResponseBytes,
-}) =>
-  new Promise<HttpDispatchResponse>((resolve, reject) => {
-    const startMs = Date.now();
-    const port = url.port ? Number(url.port) : 443;
+export interface HttpsTransportOptions {
+  ca?: string | Buffer | Array<string | Buffer>;
+}
 
-    const req = https.request(
-      {
-        protocol: "https:",
-        hostname: url.hostname,
-        servername: url.hostname,
-        port,
-        path: `${url.pathname}${url.search}`,
-        method: "POST",
-        headers: {
-          ...headers,
-          "Content-Length": String(Buffer.byteLength(body, "utf8")),
+export function createHttpsTransport(
+  transportOptions?: HttpsTransportOptions
+): HttpsTransportFn {
+  return ({
+    url,
+    pinnedAddress,
+    headers,
+    body,
+    timeoutMs,
+    maxResponseBytes,
+  }) =>
+    new Promise<HttpDispatchResponse>((resolve, reject) => {
+      const startMs = Date.now();
+      const port = url.port ? Number(url.port) : 443;
+      const { host: normalizedHostname } = stripBracketsAndZone(url.hostname);
+      const isIpLiteral = net.isIP(normalizedHostname) !== 0;
+
+      const controller = new AbortController();
+      let settled = false;
+      let activeResponse: IncomingMessage | null = null;
+      let req: ReturnType<typeof https.request> | null = null;
+
+      const cleanup = () => {
+        clearTimeout(deadlineTimer);
+      };
+
+      const finish = (result: HttpDispatchResponse) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      // Enforce a total wall-clock request deadline covering connect, TLS,
+      // headers, and response body streaming so slow-drip servers cannot hang workers.
+      const deadlineTimer = setTimeout(() => {
+        const timeoutError = new Error(
+          `Webhook request timed out after ${timeoutMs} ms`
+        );
+        controller.abort(timeoutError);
+        activeResponse?.destroy(timeoutError);
+        req?.destroy(timeoutError);
+        fail(timeoutError);
+      }, timeoutMs);
+
+      req = https.request(
+        {
+          protocol: "https:",
+          hostname: normalizedHostname,
+          servername: isIpLiteral ? undefined : normalizedHostname,
+          port,
+          path: `${url.pathname}${url.search}`,
+          method: "POST",
+          signal: controller.signal,
+          ca: transportOptions?.ca,
+          headers: {
+            ...headers,
+            "Content-Length": String(Buffer.byteLength(body, "utf8")),
+          },
+          // Pin the DNS result validated immediately prior to socket creation to prevent DNS rebinding.
+          lookup: (
+            _hostname: string,
+            options: LookupOptions,
+            callback: (
+              err: NodeJS.ErrnoException | null,
+              address: string | LookupAddress[],
+              family?: number
+            ) => void
+          ) => {
+            if (options && "all" in options && options.all) {
+              callback(null, [
+                { address: pinnedAddress.address, family: pinnedAddress.family },
+              ]);
+              return;
+            }
+            callback(null, pinnedAddress.address, pinnedAddress.family);
+          },
         },
-        // Pin the DNS result validated immediately prior to socket creation to prevent DNS rebinding.
-        lookup: (
-          _hostname: string,
-          options: LookupOptions,
-          callback: (
-            err: NodeJS.ErrnoException | null,
-            address: string | LookupAddress[],
-            family?: number
-          ) => void
-        ) => {
-          if (options && "all" in options && options.all) {
-            callback(null, [
-              { address: pinnedAddress.address, family: pinnedAddress.family },
-            ]);
-            return;
-          }
-          callback(null, pinnedAddress.address, pinnedAddress.family);
-        },
-      },
-      (res) => {
-        const statusCode = res.statusCode ?? 0;
-        const chunks: Buffer[] = [];
-        let collected = 0;
+        (res) => {
+          activeResponse = res;
+          const statusCode = res.statusCode ?? 0;
+          const chunks: Buffer[] = [];
+          let collected = 0;
 
-        res.on("data", (chunk: Buffer) => {
-          if (collected < maxResponseBytes) {
-            const slice = chunk.subarray(0, maxResponseBytes - collected);
-            chunks.push(slice);
-            collected += slice.length;
-          }
-        });
-
-        res.on("end", () => {
-          resolve({
-            statusCode,
-            bodyPreview: Buffer.concat(chunks).toString("utf8"),
-            durationMs: Date.now() - startMs,
+          res.on("data", (chunk: Buffer) => {
+            if (settled) return;
+            const remaining = maxResponseBytes - collected;
+            if (remaining > 0) {
+              const slice = chunk.subarray(0, remaining);
+              chunks.push(slice);
+              collected += slice.length;
+            }
+            if (chunk.length > remaining || collected >= maxResponseBytes) {
+              // Destroy oversized response streams immediately instead of draining them.
+              res.removeAllListeners("data");
+              res.removeAllListeners("end");
+              res.destroy();
+              req?.destroy();
+              finish({
+                statusCode,
+                bodyPreview: Buffer.concat(chunks).toString("utf8"),
+                durationMs: Date.now() - startMs,
+              });
+            }
           });
-        });
 
-        res.on("error", (err) => {
-          reject(err);
-        });
-      }
-    );
+          res.on("end", () => {
+            finish({
+              statusCode,
+              bodyPreview: Buffer.concat(chunks).toString("utf8"),
+              durationMs: Date.now() - startMs,
+            });
+          });
 
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Webhook request timed out after ${timeoutMs} ms`));
+          res.on("error", (err) => {
+            fail(err);
+          });
+        }
+      );
+
+      req.on("error", (err) => {
+        fail(err);
+      });
+
+      req.write(body, "utf8");
+      req.end();
     });
+}
 
-    req.on("error", (err) => {
-      reject(err);
-    });
-
-    req.write(body, "utf8");
-    req.end();
-  });
+const defaultHttpsTransport = createHttpsTransport();
 
 export async function dispatchSsrfSafeWebhookRequest(
   params: {

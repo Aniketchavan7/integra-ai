@@ -8,10 +8,7 @@ import {
   pgEnum,
   real,
   integer,
-<<<<<<< HEAD
   bigint,
-=======
->>>>>>> 6f30b6c (feat: add authenticated outbound webhook subscriptions for meeting lifecycle events)
   jsonb,
   index,
   uniqueIndex,
@@ -237,7 +234,6 @@ export const meetingTaskAudit = pgTable("meeting_task_audit", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
-<<<<<<< HEAD
 export const meetingMediaAssetType = pgEnum("meeting_media_asset_type", [
   "recording",
   "transcript",
@@ -259,26 +255,10 @@ export const meetingMediaAccessOutcome = pgEnum(
 // change or revocation so previously minted signed URLs cannot be reused.
 export const meetingAccessPolicies = pgTable(
   "meeting_access_policies",
-=======
-// Outbound application webhook subscriptions (issue #222).
-// Scoped to `userId` until organization workspace membership is merged.
-export const webhookDeliveryStatus = pgEnum("webhook_delivery_status", [
-  "pending",
-  "delivering",
-  "succeeded",
-  "retrying",
-  "failed",
-  "cancelled",
-]);
-
-export const webhookSubscriptions = pgTable(
-  "webhook_subscriptions",
->>>>>>> 6f30b6c (feat: add authenticated outbound webhook subscriptions for meeting lifecycle events)
   {
     id: text("id")
       .primaryKey()
       .$defaultFn(() => nanoid()),
-<<<<<<< HEAD
     meetingId: text("meeting_id")
       .notNull()
       .references(() => meetings.id, { onDelete: "cascade" }),
@@ -303,7 +283,27 @@ export const webhookSubscriptions = pgTable(
     check(
       "meeting_access_policies_version_positive",
       sql`${table.policyVersion} >= 1`
-=======
+    ),
+  ]
+);
+
+// Outbound application webhook subscriptions (issue #222).
+// Scoped to `userId` until organization workspace membership is merged.
+export const webhookDeliveryStatus = pgEnum("webhook_delivery_status", [
+  "pending",
+  "delivering",
+  "succeeded",
+  "retrying",
+  "failed",
+  "cancelled",
+]);
+
+export const webhookSubscriptions = pgTable(
+  "webhook_subscriptions",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
     userId: text("user_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
@@ -345,8 +345,10 @@ export const webhookSubscriptionSecrets = pgTable(
     index("webhook_subscription_secrets_sub_active_idx").on(
       table.subscriptionId,
       table.isActive
->>>>>>> 6f30b6c (feat: add authenticated outbound webhook subscriptions for meeting lifecycle events)
     ),
+    uniqueIndex("webhook_subscription_secrets_one_active_idx")
+      .on(table.subscriptionId)
+      .where(sql`${table.isActive} = true`),
   ]
 );
 

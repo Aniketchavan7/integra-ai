@@ -38,6 +38,10 @@ CREATE TABLE "webhook_subscription_secrets" (
 CREATE INDEX "webhook_subscription_secrets_sub_active_idx"
   ON "webhook_subscription_secrets" ("subscription_id", "is_active");
 
+CREATE UNIQUE INDEX "webhook_subscription_secrets_one_active_idx"
+  ON "webhook_subscription_secrets" ("subscription_id")
+  WHERE "is_active" = true;
+
 CREATE TABLE "outbound_webhook_events" (
   "id" text PRIMARY KEY,
   "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
@@ -66,6 +70,7 @@ CREATE TABLE "webhook_deliveries" (
   "attempt_count" integer NOT NULL DEFAULT 0,
   "max_attempts" integer NOT NULL DEFAULT 5,
   "next_retry_at" timestamp,
+  "locked_at" timestamp,
   "last_attempt_at" timestamp,
   "delivered_at" timestamp,
   "response_status" integer,
@@ -87,3 +92,6 @@ CREATE INDEX "webhook_deliveries_user_created_idx"
 
 CREATE INDEX "webhook_deliveries_status_retry_idx"
   ON "webhook_deliveries" ("status", "next_retry_at");
+
+CREATE INDEX "webhook_deliveries_status_locked_idx"
+  ON "webhook_deliveries" ("status", "locked_at");

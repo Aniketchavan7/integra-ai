@@ -9,6 +9,7 @@ import {
 import {
   executeWebhookDelivery,
   publishWebhookEvent,
+  recoverStaleWebhookDeliveries,
   type DeliveryContext,
   type DeliveryUpdatePatch,
   type StoredSubscription,
@@ -18,8 +19,15 @@ import {
   type WebhookDeliveryStore,
 } from "../server/delivery";
 import {
+  applyMediaPolicyToMeetingWebhookData,
+  buildMeetingWebhookIdempotencyKey,
+  buildTaskWebhookIdempotencyKey,
+} from "../server/emit";
+import {
   buildDeliveredPayload,
   computeRetryDelayMs,
+  PUBLIC_MEETING_FAILURE_REASON,
+  toPublicMeetingFailureReason,
 } from "../server/payload";
 import type { WebhookEventType } from "../schemas";
 import type { HttpDispatchRequest } from "../server/ssrf";
@@ -192,12 +200,14 @@ class InMemoryWebhookStore implements WebhookDeliveryStore {
       attemptCount: 0,
       maxAttempts: input.maxAttempts,
       nextRetryAt: null,
+      lockedAt: null,
       lastAttemptAt: null,
       deliveredAt: null,
       responseStatus: null,
       responseBodyPreview: null,
       errorMessage: null,
       requestDurationMs: null,
+      createdAt: new Date(),
     };
     this.deliveries.set(row.id, row);
     return row;
@@ -220,20 +230,90 @@ class InMemoryWebhookStore implements WebhookDeliveryStore {
     deliveryId: string,
     expectedAttemptCount: number,
     nextAttemptCount: number,
-    attemptedAt: Date
+    attemptedAt: Date,
+    staleBefore: Date
   ): Promise<boolean> {
     const row = this.deliveries.get(deliveryId);
     if (!row) return false;
-    if (
-      row.attemptCount !== expectedAttemptCount ||
-      (row.status !== "pending" && row.status !== "retrying")
-    ) {
+    const isClaimableStatus =
+      row.status === "pending" ||
+      row.status === "retrying" ||
+      (row.status === "delivering" &&
+        (row.lockedAt == null || row.lockedAt <= staleBefore));
+    if (row.attemptCount !== expectedAttemptCount || !isClaimableStatus) {
       return false;
     }
     row.status = "delivering";
     row.attemptCount = nextAttemptCount;
     row.lastAttemptAt = attemptedAt;
+    row.lockedAt = attemptedAt;
     return true;
+  }
+
+  async markEnqueueFailed(
+    deliveryIds: string[],
+    errorMessage: string
+  ): Promise<void> {
+    for (const id of deliveryIds) {
+      const row = this.deliveries.get(id);
+      if (row && row.status === "pending") {
+        row.status = "failed";
+        row.errorMessage = errorMessage;
+        row.nextRetryAt = null;
+        row.lockedAt = null;
+      }
+    }
+  }
+
+  async findStaleRecoverableDeliveries(params: {
+    deliveringStaleBefore: Date;
+    pendingStaleBefore: Date;
+    limit?: number;
+  }): Promise<StoredWebhookDelivery[]> {
+    const out: StoredWebhookDelivery[] = [];
+    for (const row of this.deliveries.values()) {
+      const isStaleDelivering =
+        row.status === "delivering" &&
+        (row.lockedAt == null || row.lockedAt <= params.deliveringStaleBefore);
+      const isStalePending =
+        row.status === "pending" &&
+        row.attemptCount === 0 &&
+        (row.createdAt ?? new Date(0)) <= params.pendingStaleBefore;
+      if (isStaleDelivering || isStalePending) {
+        out.push({ ...row });
+      }
+      if (out.length >= (params.limit ?? 50)) break;
+    }
+    return out;
+  }
+
+  async reclaimStaleDeliveringRow(
+    deliveryId: string,
+    expectedAttemptCount: number,
+    staleBefore: Date,
+    now: Date
+  ): Promise<"reclaimed" | "exhausted" | "skipped"> {
+    const row = this.deliveries.get(deliveryId);
+    if (
+      !row ||
+      row.attemptCount !== expectedAttemptCount ||
+      row.status !== "delivering" ||
+      (row.lockedAt != null && row.lockedAt > staleBefore)
+    ) {
+      return "skipped";
+    }
+    if (row.attemptCount >= row.maxAttempts) {
+      row.status = "failed";
+      row.lockedAt = null;
+      row.nextRetryAt = null;
+      row.errorMessage = "Delivery exhausted retry budget after worker lease expired";
+      return "exhausted";
+    }
+    row.status = "retrying";
+    row.lockedAt = null;
+    row.nextRetryAt = now;
+    row.errorMessage = "Reclaimed after stale worker lock expired";
+    return "reclaimed";
   }
 
   async finishDeliveryAttempt(
@@ -244,6 +324,7 @@ class InMemoryWebhookStore implements WebhookDeliveryStore {
     if (!row) return;
     if (row.status === "cancelled" && patch.status !== "cancelled") return;
     row.status = patch.status;
+    row.lockedAt = null;
     if (patch.nextRetryAt !== undefined) row.nextRetryAt = patch.nextRetryAt;
     if (patch.deliveredAt !== undefined) row.deliveredAt = patch.deliveredAt;
     if (patch.responseStatus !== undefined)
@@ -776,5 +857,312 @@ describe("webhook publishing, signing, redaction, retries, rotation, and deletio
     );
 
     assert.equal(afterDelete.deliveriesCreated, 0);
+  });
+
+  it("does not store outbound_webhook_events when no active subscriptions match", async () => {
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_inactive",
+      userId: "user_1",
+      url: "https://inactive.example.com/hook",
+      events: ["meeting.completed"],
+      active: false,
+    });
+    store.addSubscription({
+      id: "sub_other_event",
+      userId: "user_1",
+      url: "https://other.example.com/hook",
+      events: ["task.created"],
+      active: true,
+    });
+
+    const result = await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async () => {
+          throw new Error("Should not enqueue when nothing matches");
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.completed",
+        resourceType: "meeting",
+        resourceId: "mtg_unsub",
+        idempotencyKey: "meeting.completed:mtg_unsub:1",
+        data: { meetingId: "mtg_unsub", summary: "Sensitive summary text" },
+      }
+    );
+
+    assert.deepEqual(result, {
+      created: false,
+      eventId: null,
+      deliveriesCreated: 0,
+    });
+    assert.equal(store.events.size, 0);
+    assert.equal(store.deliveries.size, 0);
+  });
+
+  it("marks deliveries as failed when enqueueDeliveries rejects instead of leaving them pending", async () => {
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_enq_fail",
+      userId: "user_1",
+      url: "https://enq-fail.example.com/hook",
+      events: ["meeting.created"],
+    });
+
+    const errors: unknown[] = [];
+    const published = await publishWebhookEvent(
+      {
+        store,
+        enqueueDeliveries: async () => {
+          throw new Error("Inngest unavailable");
+        },
+        onEnqueueError: (err) => errors.push(err),
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.created",
+        resourceType: "meeting",
+        resourceId: "mtg_enq_fail",
+        idempotencyKey: "meeting.created:mtg_enq_fail",
+        data: { meetingId: "mtg_enq_fail" },
+      }
+    );
+
+    assert.equal(published.created, true);
+    assert.equal(published.deliveriesCreated, 1);
+    assert.equal(errors.length, 1);
+
+    const [delivery] = [...store.deliveries.values()];
+    assert.equal(delivery.status, "failed");
+    assert.equal(delivery.errorMessage, "Unable to enqueue webhook delivery");
+  });
+
+  it("reclaims stale locked delivering rows after worker crash and exhausts 503 / fails 4xx", async () => {
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_stale",
+      userId: "user_1",
+      url: "https://stale.example.com/hook",
+      events: ["meeting.started", "meeting.ended"],
+    });
+
+    const queued: string[] = [];
+    await publishWebhookEvent(
+      {
+        store,
+        maxAttempts: 3,
+        enqueueDeliveries: async (items) => {
+          queued.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.started",
+        resourceType: "meeting",
+        resourceId: "mtg_crash",
+        idempotencyKey: "meeting.started:mtg_crash:1",
+        data: { meetingId: "mtg_crash" },
+      }
+    );
+
+    const deliveryId = queued[0];
+    const crashTime = new Date("2026-12-28T10:00:00.000Z");
+    const claimed = await store.claimDeliveryAttempt(
+      deliveryId,
+      0,
+      1,
+      crashTime,
+      new Date(crashTime.getTime() - 60_000)
+    );
+    assert.equal(claimed, true);
+    assert.equal(store.deliveries.get(deliveryId)?.status, "delivering");
+
+    // Within active lease window, a second worker must skip.
+    const activeLeaseRes = await executeWebhookDelivery(
+      {
+        store,
+        lookup: publicLookup,
+        encryptionKey: TEST_ENCRYPTION_KEY,
+        now: () => new Date(crashTime.getTime() + 10_000),
+        leaseMs: 60_000,
+        transport: async () => ({ statusCode: 200, bodyPreview: "ok", durationMs: 5 }),
+      },
+      deliveryId
+    );
+    assert.equal(activeLeaseRes.action, "skipped");
+
+    // After lease expires, sweeper reclaims and re-enqueues, and execution succeeds.
+    const recoveredQueue: string[] = [];
+    const recovery = await recoverStaleWebhookDeliveries({
+      store,
+      enqueueDeliveries: async (items) => {
+        recoveredQueue.push(...items.map((i) => i.deliveryId));
+      },
+      now: () => new Date(crashTime.getTime() + 65_000),
+      leaseMs: 60_000,
+    });
+    assert.equal(recovery.reclaimedDelivering, 1);
+    assert.deepEqual(recoveredQueue, [deliveryId]);
+    assert.equal(store.deliveries.get(deliveryId)?.status, "retrying");
+    assert.equal(store.deliveries.get(deliveryId)?.lockedAt, null);
+
+    // Exhaust remaining attempts with 503 responses.
+    const deps503 = {
+      store,
+      lookup: publicLookup,
+      encryptionKey: TEST_ENCRYPTION_KEY,
+      now: () => new Date(crashTime.getTime() + 70_000),
+      retryOptions: { baseDelayMs: 1000, maxDelayMs: 10_000, jitterRatio: 0 },
+      transport: async () => ({
+        statusCode: 503,
+        bodyPreview: "overloaded",
+        durationMs: 10,
+      }),
+    };
+    const attempt2 = await executeWebhookDelivery(deps503, deliveryId);
+    assert.equal(attempt2.action, "retry");
+    const attempt3 = await executeWebhookDelivery(deps503, deliveryId);
+    assert.equal(attempt3.action, "failed");
+    assert.equal(store.deliveries.get(deliveryId)?.status, "failed");
+    assert.equal(store.deliveries.get(deliveryId)?.attemptCount, 3);
+    assert.equal(store.deliveries.get(deliveryId)?.lockedAt, null);
+
+    // Permanent 4xx failure stops after 1 attempt.
+    const queued4xx: string[] = [];
+    await publishWebhookEvent(
+      {
+        store,
+        maxAttempts: 5,
+        enqueueDeliveries: async (items) => {
+          queued4xx.push(...items.map((i) => i.deliveryId));
+        },
+      },
+      {
+        userId: "user_1",
+        eventType: "meeting.ended",
+        resourceType: "meeting",
+        resourceId: "mtg_404",
+        idempotencyKey: "meeting.ended:mtg_404:1",
+        data: { meetingId: "mtg_404" },
+      }
+    );
+    const res404 = await executeWebhookDelivery(
+      {
+        store,
+        lookup: publicLookup,
+        encryptionKey: TEST_ENCRYPTION_KEY,
+        transport: async () => ({
+          statusCode: 404,
+          bodyPreview: "not found",
+          durationMs: 5,
+        }),
+      },
+      queued4xx[0]
+    );
+    assert.equal(res404.action, "failed");
+    assert.equal(store.deliveries.get(queued4xx[0])?.status, "failed");
+    assert.equal(store.deliveries.get(queued4xx[0])?.attemptCount, 1);
+  });
+
+  it("sanitizes internal error messages in meeting.failed payloads and enforces media access policies", () => {
+    const leakyError = new Error(
+      "OpenAI key sk-live-secret-123 failed against postgresql://admin:supersecret@db.internal:5432/prod\n at processTicks"
+    );
+    const sanitized = toPublicMeetingFailureReason(leakyError);
+    assert.equal(sanitized, PUBLIC_MEETING_FAILURE_REASON);
+    assert.equal(sanitized.includes("sk-live"), false);
+    assert.equal(sanitized.includes("supersecret"), false);
+    assert.equal(sanitized.includes("postgresql://"), false);
+
+    const failedPayload = applyMediaPolicyToMeetingWebhookData({
+      eventType: "meeting.failed",
+      meeting: {
+        id: "mtg_fail",
+        userId: "user_1",
+        name: "Incident Review",
+        status: "cancelled",
+        agentId: "agent_1",
+        recordingUrl: "https://stream.example.com/rec.mp4?token=secret",
+        transcriptUrl: "https://stream.example.com/tr.jsonl?token=secret",
+      },
+      policy: {
+        allowRecording: false,
+        allowTranscript: false,
+        ttlSeconds: 300,
+        policyVersion: 2,
+        revokedAt: new Date("2026-12-28T00:00:00.000Z"),
+      },
+      failureReason: leakyError.message,
+    });
+
+    assert.equal(failedPayload.failureReason, PUBLIC_MEETING_FAILURE_REASON);
+    assert.equal(failedPayload.recordingUrl, null);
+    assert.equal(failedPayload.recordingRedacted, true);
+    assert.equal(failedPayload.transcriptUrl, null);
+  });
+
+  it("derives deterministic idempotency keys for meeting and task mutations and deduplicates retries", async () => {
+    const updatedAt = new Date("2026-12-28T15:00:00.000Z");
+    const completedAt = new Date("2026-12-28T15:05:00.000Z");
+
+    const k1 = buildMeetingWebhookIdempotencyKey({
+      eventType: "meeting.updated",
+      meeting: { id: "mtg_1", status: "upcoming", updatedAt },
+    });
+    const k2 = buildMeetingWebhookIdempotencyKey({
+      eventType: "meeting.updated",
+      meeting: { id: "mtg_1", status: "upcoming", updatedAt },
+    });
+    assert.equal(k1, k2);
+    assert.equal(k1, "meeting.updated:mtg_1:upcoming:2026-12-28T15:00:00.000Z");
+
+    const t1 = buildTaskWebhookIdempotencyKey({
+      eventType: "task.completed",
+      task: { id: "task_9", status: "completed", completedAt, updatedAt },
+    });
+    const t2 = buildTaskWebhookIdempotencyKey({
+      eventType: "task.completed",
+      task: { id: "task_9", status: "completed", completedAt, updatedAt },
+    });
+    assert.equal(t1, t2);
+    assert.equal(t1, "task.completed:task_9:2026-12-28T15:05:00.000Z");
+
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_idem",
+      userId: "user_1",
+      url: "https://idem.example.com/hook",
+      events: ["meeting.updated"],
+    });
+
+    const first = await publishWebhookEvent(
+      { store, enqueueDeliveries: async () => {} },
+      {
+        userId: "user_1",
+        eventType: "meeting.updated",
+        resourceType: "meeting",
+        resourceId: "mtg_1",
+        idempotencyKey: k1,
+        data: { meetingId: "mtg_1" },
+      }
+    );
+    const retry = await publishWebhookEvent(
+      { store, enqueueDeliveries: async () => {} },
+      {
+        userId: "user_1",
+        eventType: "meeting.updated",
+        resourceType: "meeting",
+        resourceId: "mtg_1",
+        idempotencyKey: k2,
+        data: { meetingId: "mtg_1" },
+      }
+    );
+
+    assert.equal(first.created, true);
+    assert.equal(retry.created, false);
+    assert.equal(store.events.size, 1);
+    assert.equal(store.deliveries.size, 1);
   });
 });

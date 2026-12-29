@@ -45,6 +45,9 @@ export interface StoredWebhookEvent {
   payload: Record<string, unknown>;
 }
 
+export const DEFAULT_DELIVERY_LEASE_MS = 60_000;
+export const DEFAULT_PENDING_RECOVERY_AGE_MS = 60_000;
+
 export interface StoredWebhookDelivery {
   id: string;
   userId: string;
@@ -56,12 +59,14 @@ export interface StoredWebhookDelivery {
   attemptCount: number;
   maxAttempts: number;
   nextRetryAt: Date | null;
+  lockedAt?: Date | null;
   lastAttemptAt: Date | null;
   deliveredAt: Date | null;
   responseStatus: number | null;
   responseBodyPreview: string | null;
   errorMessage: string | null;
   requestDurationMs: number | null;
+  createdAt?: Date;
 }
 
 export interface MatchingSubscriptionRecord {
@@ -114,8 +119,25 @@ export interface WebhookDeliveryStore {
     deliveryId: string,
     expectedAttemptCount: number,
     nextAttemptCount: number,
-    attemptedAt: Date
+    attemptedAt: Date,
+    staleBefore: Date
   ): Promise<boolean>;
+  markEnqueueFailed(
+    deliveryIds: string[],
+    errorMessage: string,
+    failedAt: Date
+  ): Promise<void>;
+  findStaleRecoverableDeliveries?(params: {
+    deliveringStaleBefore: Date;
+    pendingStaleBefore: Date;
+    limit?: number;
+  }): Promise<StoredWebhookDelivery[]>;
+  reclaimStaleDeliveringRow?(
+    deliveryId: string,
+    expectedAttemptCount: number,
+    staleBefore: Date,
+    now: Date
+  ): Promise<"reclaimed" | "exhausted" | "skipped">;
   finishDeliveryAttempt(
     deliveryId: string,
     patch: DeliveryUpdatePatch
@@ -149,6 +171,14 @@ export async function publishWebhookEvent(
   eventId: string | null;
   deliveriesCreated: number;
 }> {
+  const subscriptions = await deps.store.findMatchingSubscriptions(
+    input.userId,
+    input.eventType
+  );
+  if (subscriptions.length === 0) {
+    return { created: false, eventId: null, deliveriesCreated: 0 };
+  }
+
   const eventId = nanoid();
   const envelope = buildWebhookEnvelope({
     id: eventId,
@@ -172,14 +202,6 @@ export async function publishWebhookEvent(
 
   if (!storedEvent) {
     return { created: false, eventId: null, deliveriesCreated: 0 };
-  }
-
-  const subscriptions = await deps.store.findMatchingSubscriptions(
-    input.userId,
-    input.eventType
-  );
-  if (subscriptions.length === 0) {
-    return { created: true, eventId: storedEvent.id, deliveriesCreated: 0 };
   }
 
   const maxAttempts = deps.maxAttempts ?? 5;
@@ -212,6 +234,15 @@ export async function publishWebhookEvent(
       await deps.enqueueDeliveries(createdDeliveries);
     } catch (error) {
       deps.onEnqueueError?.(error);
+      try {
+        await deps.store.markEnqueueFailed(
+          createdDeliveries.map((d) => d.deliveryId),
+          "Unable to enqueue webhook delivery",
+          new Date()
+        );
+      } catch (markError) {
+        deps.onEnqueueError?.(markError);
+      }
     }
   }
 
@@ -236,6 +267,7 @@ export interface ExecuteWebhookDeliveryDeps {
   encryptionKey?: string;
   now?: () => Date;
   timeoutMs?: number;
+  leaseMs?: number;
   retryOptions?: {
     baseDelayMs?: number;
     maxDelayMs?: number;
@@ -284,13 +316,37 @@ export async function executeWebhookDelivery(
 
   const nowFn = deps.now ?? (() => new Date());
   const attemptStart = nowFn();
+  const leaseMs = deps.leaseMs ?? DEFAULT_DELIVERY_LEASE_MS;
+  const staleBefore = new Date(attemptStart.getTime() - leaseMs);
+
+  if (delivery.status === "delivering") {
+    const lockedAt = delivery.lockedAt ?? delivery.lastAttemptAt ?? null;
+    if (lockedAt !== null && lockedAt > staleBefore) {
+      return {
+        action: "skipped",
+        reason: "Concurrent delivery attempt is already in progress",
+      };
+    }
+
+    if (delivery.attemptCount >= delivery.maxAttempts) {
+      const reason = "Delivery exhausted retry budget after worker lease expired";
+      await deps.store.finishDeliveryAttempt(delivery.id, {
+        status: "failed",
+        errorMessage: reason,
+        nextRetryAt: null,
+      });
+      return { action: "failed", errorMessage: reason };
+    }
+  }
+
   const nextAttempt = delivery.attemptCount + 1;
 
   const claimed = await deps.store.claimDeliveryAttempt(
     delivery.id,
     delivery.attemptCount,
     nextAttempt,
-    attemptStart
+    attemptStart,
+    staleBefore
   );
   if (!claimed) {
     return {
@@ -424,4 +480,96 @@ export async function executeWebhookDelivery(
     });
     return { action: "retry", delayMs, errorMessage: message };
   }
+}
+
+export async function recoverStaleWebhookDeliveries(deps: {
+  store: WebhookDeliveryStore;
+  enqueueDeliveries: (
+    deliveries: Array<{ deliveryId: string; idempotencyKey: string }>
+  ) => Promise<void>;
+  now?: () => Date;
+  leaseMs?: number;
+  pendingStaleMs?: number;
+  limit?: number;
+  onError?: (error: unknown) => void;
+}): Promise<{
+  reclaimedDelivering: number;
+  exhaustedDelivering: number;
+  reenqueuedPending: number;
+}> {
+  if (!deps.store.findStaleRecoverableDeliveries) {
+    return {
+      reclaimedDelivering: 0,
+      exhaustedDelivering: 0,
+      reenqueuedPending: 0,
+    };
+  }
+
+  const now = (deps.now ?? (() => new Date()))();
+  const deliveringStaleBefore = new Date(
+    now.getTime() - (deps.leaseMs ?? DEFAULT_DELIVERY_LEASE_MS)
+  );
+  const pendingStaleBefore = new Date(
+    now.getTime() - (deps.pendingStaleMs ?? DEFAULT_PENDING_RECOVERY_AGE_MS)
+  );
+
+  const candidates = await deps.store.findStaleRecoverableDeliveries({
+    deliveringStaleBefore,
+    pendingStaleBefore,
+    limit: deps.limit ?? 50,
+  });
+
+  const toEnqueue: Array<{ deliveryId: string; idempotencyKey: string }> = [];
+  let reclaimedDelivering = 0;
+  let exhaustedDelivering = 0;
+  let reenqueuedPending = 0;
+
+  for (const row of candidates) {
+    if (row.status === "delivering" && deps.store.reclaimStaleDeliveringRow) {
+      const outcome = await deps.store.reclaimStaleDeliveringRow(
+        row.id,
+        row.attemptCount,
+        deliveringStaleBefore,
+        now
+      );
+      if (outcome === "reclaimed") {
+        reclaimedDelivering += 1;
+        toEnqueue.push({
+          deliveryId: row.id,
+          idempotencyKey: `${row.idempotencyKey}:recover:${now.getTime()}`,
+        });
+      } else if (outcome === "exhausted") {
+        exhaustedDelivering += 1;
+      }
+    } else if (row.status === "pending") {
+      reenqueuedPending += 1;
+      toEnqueue.push({
+        deliveryId: row.id,
+        idempotencyKey: `${row.idempotencyKey}:pending:${now.getTime()}`,
+      });
+    }
+  }
+
+  if (toEnqueue.length > 0) {
+    try {
+      await deps.enqueueDeliveries(toEnqueue);
+    } catch (error) {
+      deps.onError?.(error);
+      try {
+        await deps.store.markEnqueueFailed(
+          toEnqueue.map((d) => d.deliveryId),
+          "Unable to enqueue recovered webhook delivery",
+          new Date()
+        );
+      } catch (markError) {
+        deps.onError?.(markError);
+      }
+    }
+  }
+
+  return {
+    reclaimedDelivering,
+    exhaustedDelivering,
+    reenqueuedPending,
+  };
 }

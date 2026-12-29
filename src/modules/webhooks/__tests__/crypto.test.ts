@@ -90,4 +90,96 @@ describe("webhook crypto", () => {
       false
     );
   });
+
+  it("enforces dedicated WEBHOOK_ENCRYPTION_KEY in production and decouples from BETTER_AUTH_SECRET", () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevWebhookKey = process.env.WEBHOOK_ENCRYPTION_KEY;
+    const prevAuthSecret = process.env.BETTER_AUTH_SECRET;
+
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+      delete process.env.WEBHOOK_ENCRYPTION_KEY;
+      process.env.BETTER_AUTH_SECRET = "auth-secret-should-not-be-used-in-prod";
+
+      assert.throws(
+        () => encryptWebhookSecret("whsec_prod_test"),
+        /WEBHOOK_ENCRYPTION_KEY is required in production/
+      );
+
+      process.env.WEBHOOK_ENCRYPTION_KEY = "dedicated-prod-webhook-key";
+      const encrypted = encryptWebhookSecret("whsec_prod_test");
+
+      // Rotating BETTER_AUTH_SECRET must not affect webhook secret decryption.
+      process.env.BETTER_AUTH_SECRET = "rotated-auth-secret";
+      assert.equal(decryptWebhookSecret(encrypted), "whsec_prod_test");
+
+      delete process.env.WEBHOOK_ENCRYPTION_KEY;
+      assert.throws(
+        () => decryptWebhookSecret(encrypted),
+        /WEBHOOK_ENCRYPTION_KEY is required in production/
+      );
+
+      // Non-production still allows BETTER_AUTH_SECRET fallback.
+      (process.env as Record<string, string | undefined>).NODE_ENV = "test";
+      const devEncrypted = encryptWebhookSecret("whsec_dev_test");
+      assert.equal(decryptWebhookSecret(devEncrypted), "whsec_dev_test");
+    } finally {
+      (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+      if (prevWebhookKey === undefined) delete process.env.WEBHOOK_ENCRYPTION_KEY;
+      else process.env.WEBHOOK_ENCRYPTION_KEY = prevWebhookKey;
+      if (prevAuthSecret === undefined) delete process.env.BETTER_AUTH_SECRET;
+      else process.env.BETTER_AUTH_SECRET = prevAuthSecret;
+    }
+  });
+
+  it("rejects non-12-byte IVs and truncated or oversized GCM auth tags", () => {
+    const key = "test-encryption-key-material";
+    const encrypted = encryptWebhookSecret("whsec_strict_gcm_params", key);
+    const parts = encrypted.split(":");
+    assert.equal(parts.length, 5);
+
+    const shortIv = Buffer.alloc(8, 1).toString("base64url");
+    const longIv = Buffer.alloc(16, 1).toString("base64url");
+    assert.throws(
+      () =>
+        decryptWebhookSecret(
+          [parts[0], parts[1], shortIv, parts[3], parts[4]].join(":"),
+          key
+        ),
+      /Invalid encrypted webhook secret IV length/
+    );
+    assert.throws(
+      () =>
+        decryptWebhookSecret(
+          [parts[0], parts[1], longIv, parts[3], parts[4]].join(":"),
+          key
+        ),
+      /Invalid encrypted webhook secret IV length/
+    );
+
+    const truncatedTag = Buffer.from(parts[3], "base64url")
+      .subarray(0, 8)
+      .toString("base64url");
+    const oversizedTag = Buffer.concat([
+      Buffer.from(parts[3], "base64url"),
+      Buffer.from([1]),
+    ]).toString("base64url");
+
+    assert.throws(
+      () =>
+        decryptWebhookSecret(
+          [parts[0], parts[1], parts[2], truncatedTag, parts[4]].join(":"),
+          key
+        ),
+      /Invalid encrypted webhook secret authentication tag length/
+    );
+    assert.throws(
+      () =>
+        decryptWebhookSecret(
+          [parts[0], parts[1], parts[2], oversizedTag, parts[4]].join(":"),
+          key
+        ),
+      /Invalid encrypted webhook secret authentication tag length/
+    );
+  });
 });

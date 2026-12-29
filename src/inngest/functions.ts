@@ -15,9 +15,16 @@ import {
 } from "@/db/schema";
 import { inngest } from "@/inngest/client";
 import { toSummaryStepError } from "@/inngest/summary-step-error";
-import { executeWebhookDelivery } from "@/modules/webhooks/server/delivery";
+import {
+  executeWebhookDelivery,
+  recoverStaleWebhookDeliveries,
+} from "@/modules/webhooks/server/delivery";
 import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
-import { drizzleWebhookStore } from "@/modules/webhooks/server/production-store";
+import { toPublicMeetingFailureReason } from "@/modules/webhooks/server/payload";
+import {
+  drizzleWebhookStore,
+  enqueueWebhookDeliveries,
+} from "@/modules/webhooks/server/production-store";
 
 import {
   fetchTranscriptText,
@@ -68,6 +75,7 @@ export const meetingsProcessing = inngest.createFunction(
       console.error("Meeting summary generation failed", {
         meetingId: event.data.event.data.meetingId,
         error: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
       });
 
       const [failedMeeting] = await db
@@ -86,8 +94,7 @@ export const meetingsProcessing = inngest.createFunction(
           eventType: "meeting.failed",
           meeting: failedMeeting,
           idempotencyKey: `meeting.failed:${failedMeeting.id}:${event.data.event.id ?? "failure"}`,
-          failureReason:
-            error instanceof Error ? error.message : SUMMARY_FAILURE_MESSAGE,
+          failureReason: toPublicMeetingFailureReason(error),
         });
       }
     },
@@ -501,5 +508,23 @@ export const deliverWebhook = inngest.createFunction(
     }
 
     return result;
+  }
+);
+
+export const recoverStaleWebhooks = inngest.createFunction(
+  {
+    id: "webhooks/recover-stale",
+  },
+  { cron: "*/5 * * * *" },
+  async () => {
+    return recoverStaleWebhookDeliveries({
+      store: drizzleWebhookStore,
+      enqueueDeliveries: enqueueWebhookDeliveries,
+      onError: (error) => {
+        console.error("Failed to recover stale webhook deliveries", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
   }
 );

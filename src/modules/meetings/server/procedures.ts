@@ -74,7 +74,10 @@ import {
   RISK_STATUSES,
   riskAlertPreferencesSchema,
 } from "./risk-detection";
-import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
+import {
+  buildMeetingWebhookIdempotencyKey,
+  emitMeetingWebhookEvent,
+} from "@/modules/webhooks/server/emit";
 
 const decisionItemSelection = {
   ...getTableColumns(meetingDecisionItems),
@@ -126,7 +129,7 @@ export const meetingsRouter = createTRPCRouter({
 
       const [claimedMeeting] = await db
         .update(meetings)
-        .set({ status: "processing", summary: null })
+        .set({ status: "processing", summary: null, updatedAt: new Date() })
         .where(
           and(
             eq(meetings.id, input.id),
@@ -141,11 +144,16 @@ export const meetingsRouter = createTRPCRouter({
         throw new TRPCError({ code: "CONFLICT", message: "Summary processing is already in progress" });
       }
 
+      let inngestEventId: string | undefined;
       try {
-        await inngest.send({
+        const sendResult = await inngest.send({
           name: "meetings/processing",
           data: { meetingId: claimedMeeting.id, transcriptUrl: claimedMeeting.transcriptUrl },
         });
+        const ids = (sendResult as { ids?: unknown[] } | undefined)?.ids;
+        if (Array.isArray(ids) && typeof ids[0] === "string") {
+          inngestEventId = ids[0];
+        }
       } catch (error) {
         await db
           .update(meetings)
@@ -158,6 +166,11 @@ export const meetingsRouter = createTRPCRouter({
       await emitMeetingWebhookEvent({
         eventType: "meeting.processing",
         meeting: claimedMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.processing",
+          meeting: claimedMeeting,
+          qualifier: inngestEventId,
+        }),
       });
 
       return { status: "processing" as const };
@@ -956,6 +969,10 @@ export const meetingsRouter = createTRPCRouter({
       await emitMeetingWebhookEvent({
         eventType: "meeting.cancelled",
         meeting: cancelledMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.cancelled",
+          meeting: cancelledMeeting,
+        }),
       });
 
       return redactMeetingMediaFields(cancelledMeeting);
@@ -979,6 +996,10 @@ export const meetingsRouter = createTRPCRouter({
       await emitMeetingWebhookEvent({
         eventType: "meeting.deleted",
         meeting: removedMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.deleted",
+          meeting: removedMeeting,
+        }),
       });
 
       return redactMeetingMediaFields(removedMeeting);
@@ -1067,6 +1088,10 @@ export const meetingsRouter = createTRPCRouter({
       await emitMeetingWebhookEvent({
         eventType: "meeting.updated",
         meeting: updatedMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.updated",
+          meeting: updatedMeeting,
+        }),
       });
 
       return redactMeetingMediaFields(updatedMeeting);
@@ -1165,6 +1190,10 @@ export const meetingsRouter = createTRPCRouter({
         await emitMeetingWebhookEvent({
           eventType: "meeting.created",
           meeting: createdMeeting,
+          idempotencyKey: buildMeetingWebhookIdempotencyKey({
+            eventType: "meeting.created",
+            meeting: createdMeeting,
+          }),
         });
 
         return redactMeetingMediaFields(createdMeeting);

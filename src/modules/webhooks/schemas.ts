@@ -143,6 +143,7 @@ export function isValidHttpsWebhookUrlSyntax(rawUrl: string): boolean {
     if (parsed.protocol !== "https:") return false;
     if (!parsed.hostname) return false;
     if (parsed.username !== "" || parsed.password !== "") return false;
+    if (parsed.port && parsed.port !== "443") return false;
     return true;
   } catch {
     return false;

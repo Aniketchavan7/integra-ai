@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { db } from "@/db";
@@ -18,6 +18,7 @@ import {
   webhookSubscriptionUpdateSchema,
 } from "../schemas";
 import { encryptWebhookSecret, generateWebhookSecret } from "./crypto";
+import { DEFAULT_DELIVERY_LEASE_MS } from "./delivery";
 import { SSRFError, validateWebhookEndpointUrl } from "./ssrf";
 
 export const webhooksRouter = createTRPCRouter({
@@ -149,47 +150,51 @@ export const webhooksRouter = createTRPCRouter({
       const { secret, secretPrefix } = generateWebhookSecret();
       const secretEncrypted = encryptWebhookSecret(secret);
 
-      const [subscription] = await db
-        .insert(webhookSubscriptions)
-        .values({
-          userId,
-          name: input.name,
-          url: input.url,
-          events: input.events,
-          includeTranscript: input.includeTranscript,
-          active: true,
-        })
-        .returning({
-          id: webhookSubscriptions.id,
-          name: webhookSubscriptions.name,
-          url: webhookSubscriptions.url,
-          events: webhookSubscriptions.events,
-          includeTranscript: webhookSubscriptions.includeTranscript,
-          active: webhookSubscriptions.active,
-          createdAt: webhookSubscriptions.createdAt,
-          updatedAt: webhookSubscriptions.updatedAt,
-        });
+      const created = await db.transaction(async (tx) => {
+        const [subscription] = await tx
+          .insert(webhookSubscriptions)
+          .values({
+            userId,
+            name: input.name,
+            url: input.url,
+            events: input.events,
+            includeTranscript: input.includeTranscript,
+            active: true,
+          })
+          .returning({
+            id: webhookSubscriptions.id,
+            name: webhookSubscriptions.name,
+            url: webhookSubscriptions.url,
+            events: webhookSubscriptions.events,
+            includeTranscript: webhookSubscriptions.includeTranscript,
+            active: webhookSubscriptions.active,
+            createdAt: webhookSubscriptions.createdAt,
+            updatedAt: webhookSubscriptions.updatedAt,
+          });
 
-      const [secretRow] = await db
-        .insert(webhookSubscriptionSecrets)
-        .values({
-          subscriptionId: subscription.id,
-          secretPrefix,
-          secretEncrypted,
-          version: 1,
-          isActive: true,
-        })
-        .returning({
-          version: webhookSubscriptionSecrets.version,
-          createdAt: webhookSubscriptionSecrets.createdAt,
-        });
+        const [secretRow] = await tx
+          .insert(webhookSubscriptionSecrets)
+          .values({
+            subscriptionId: subscription.id,
+            secretPrefix,
+            secretEncrypted,
+            version: 1,
+            isActive: true,
+          })
+          .returning({
+            version: webhookSubscriptionSecrets.version,
+            createdAt: webhookSubscriptionSecrets.createdAt,
+          });
+
+        return { subscription, secretRow };
+      });
 
       return {
         subscription: {
-          ...subscription,
+          ...created.subscription,
           secretPrefix,
-          secretVersion: secretRow.version,
-          secretCreatedAt: secretRow.createdAt,
+          secretVersion: created.secretRow.version,
+          secretCreatedAt: created.secretRow.createdAt,
           deliveryStats: { succeeded: 0, failed: 0, pending: 0 },
         },
         secret,
@@ -234,138 +239,148 @@ export const webhooksRouter = createTRPCRouter({
       }
 
       const now = new Date();
-      const [updated] = await db
-        .update(webhookSubscriptions)
-        .set({
-          name: input.name,
-          url: input.url,
-          events: input.events,
-          includeTranscript: input.includeTranscript,
-          active: input.active,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(webhookSubscriptions.id, input.id),
-            eq(webhookSubscriptions.userId, userId),
-            isNull(webhookSubscriptions.deletedAt)
-          )
-        )
-        .returning({
-          id: webhookSubscriptions.id,
-          name: webhookSubscriptions.name,
-          url: webhookSubscriptions.url,
-          events: webhookSubscriptions.events,
-          includeTranscript: webhookSubscriptions.includeTranscript,
-          active: webhookSubscriptions.active,
-          createdAt: webhookSubscriptions.createdAt,
-          updatedAt: webhookSubscriptions.updatedAt,
-        });
-
-      if (!updated) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Webhook subscription not found",
-        });
-      }
-
-      if (input.active === false) {
-        await db
-          .update(webhookDeliveries)
+      return db.transaction(async (tx) => {
+        const [updated] = await tx
+          .update(webhookSubscriptions)
           .set({
-            status: "cancelled",
-            errorMessage: "Subscription disabled",
-            nextRetryAt: null,
+            name: input.name,
+            url: input.url,
+            events: input.events,
+            includeTranscript: input.includeTranscript,
+            active: input.active,
             updatedAt: now,
           })
           .where(
             and(
-              eq(webhookDeliveries.subscriptionId, updated.id),
-              eq(webhookDeliveries.userId, userId),
-              inArray(webhookDeliveries.status, ["pending", "retrying"])
+              eq(webhookSubscriptions.id, input.id),
+              eq(webhookSubscriptions.userId, userId),
+              isNull(webhookSubscriptions.deletedAt)
             )
-          );
-      }
+          )
+          .returning({
+            id: webhookSubscriptions.id,
+            name: webhookSubscriptions.name,
+            url: webhookSubscriptions.url,
+            events: webhookSubscriptions.events,
+            includeTranscript: webhookSubscriptions.includeTranscript,
+            active: webhookSubscriptions.active,
+            createdAt: webhookSubscriptions.createdAt,
+            updatedAt: webhookSubscriptions.updatedAt,
+          });
 
-      return updated;
+        if (!updated) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Webhook subscription not found",
+          });
+        }
+
+        if (input.active === false) {
+          await tx
+            .update(webhookDeliveries)
+            .set({
+              status: "cancelled",
+              errorMessage: "Subscription disabled",
+              nextRetryAt: null,
+              lockedAt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(webhookDeliveries.subscriptionId, updated.id),
+                eq(webhookDeliveries.userId, userId),
+                inArray(webhookDeliveries.status, ["pending", "retrying"])
+              )
+            );
+        }
+
+        return updated;
+      });
     }),
 
   rotateSecret: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
       const userId = ctx.auth.user.id;
-
-      const [existing] = await db
-        .select({ id: webhookSubscriptions.id })
-        .from(webhookSubscriptions)
-        .where(
-          and(
-            eq(webhookSubscriptions.id, input.id),
-            eq(webhookSubscriptions.userId, userId),
-            isNull(webhookSubscriptions.deletedAt)
-          )
-        );
-
-      if (!existing) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Webhook subscription not found",
-        });
-      }
-
-      const [latestSecret] = await db
-        .select({ version: webhookSubscriptionSecrets.version })
-        .from(webhookSubscriptionSecrets)
-        .where(eq(webhookSubscriptionSecrets.subscriptionId, input.id))
-        .orderBy(desc(webhookSubscriptionSecrets.version))
-        .limit(1);
-
-      const nextVersion = (latestSecret?.version ?? 0) + 1;
       const now = new Date();
       const { secret, secretPrefix } = generateWebhookSecret();
       const secretEncrypted = encryptWebhookSecret(secret);
 
-      await db
-        .update(webhookSubscriptionSecrets)
-        .set({
-          isActive: false,
-          revokedAt: now,
-        })
-        .where(
-          and(
-            eq(webhookSubscriptionSecrets.subscriptionId, input.id),
-            eq(webhookSubscriptionSecrets.isActive, true)
+      const nextVersion = await db.transaction(async (tx) => {
+        // Lock the parent subscription row to serialize concurrent rotations.
+        const [existing] = await tx
+          .select({ id: webhookSubscriptions.id })
+          .from(webhookSubscriptions)
+          .where(
+            and(
+              eq(webhookSubscriptions.id, input.id),
+              eq(webhookSubscriptions.userId, userId),
+              isNull(webhookSubscriptions.deletedAt)
+            )
           )
-        );
+          .for("update");
 
-      await db
-        .update(webhookDeliveries)
-        .set({
-          status: "cancelled",
-          errorMessage: "Subscription secret rotated; queued delivery cancelled",
-          nextRetryAt: null,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(webhookDeliveries.subscriptionId, input.id),
-            eq(webhookDeliveries.userId, userId),
-            inArray(webhookDeliveries.status, ["pending", "retrying"])
-          )
-        );
+        if (!existing) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Webhook subscription not found",
+          });
+        }
 
-      await db.insert(webhookSubscriptionSecrets).values({
-        subscriptionId: input.id,
-        secretPrefix,
-        secretEncrypted,
-        version: nextVersion,
-        isActive: true,
+        const [latestSecret] = await tx
+          .select({ version: webhookSubscriptionSecrets.version })
+          .from(webhookSubscriptionSecrets)
+          .where(eq(webhookSubscriptionSecrets.subscriptionId, input.id))
+          .orderBy(desc(webhookSubscriptionSecrets.version))
+          .limit(1);
+
+        const computedNextVersion = (latestSecret?.version ?? 0) + 1;
+
+        await tx
+          .update(webhookSubscriptionSecrets)
+          .set({
+            isActive: false,
+            revokedAt: now,
+          })
+          .where(
+            and(
+              eq(webhookSubscriptionSecrets.subscriptionId, input.id),
+              eq(webhookSubscriptionSecrets.isActive, true)
+            )
+          );
+
+        await tx
+          .update(webhookDeliveries)
+          .set({
+            status: "cancelled",
+            errorMessage: "Subscription secret rotated; queued delivery cancelled",
+            nextRetryAt: null,
+            lockedAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(webhookDeliveries.subscriptionId, input.id),
+              eq(webhookDeliveries.userId, userId),
+              inArray(webhookDeliveries.status, ["pending", "retrying"])
+            )
+          );
+
+        await tx.insert(webhookSubscriptionSecrets).values({
+          subscriptionId: input.id,
+          secretPrefix,
+          secretEncrypted,
+          version: computedNextVersion,
+          isActive: true,
+        });
+
+        await tx
+          .update(webhookSubscriptions)
+          .set({ updatedAt: now })
+          .where(eq(webhookSubscriptions.id, input.id));
+
+        return computedNextVersion;
       });
-
-      await db
-        .update(webhookSubscriptions)
-        .set({ updatedAt: now })
-        .where(eq(webhookSubscriptions.id, input.id));
 
       return {
         subscriptionId: input.id,
@@ -381,31 +396,31 @@ export const webhooksRouter = createTRPCRouter({
       const userId = ctx.auth.user.id;
       const now = new Date();
 
-      const [deleted] = await db
-        .update(webhookSubscriptions)
-        .set({
-          active: false,
-          deletedAt: now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(webhookSubscriptions.id, input.id),
-            eq(webhookSubscriptions.userId, userId),
-            isNull(webhookSubscriptions.deletedAt)
+      const deletedId = await db.transaction(async (tx) => {
+        const [deleted] = await tx
+          .update(webhookSubscriptions)
+          .set({
+            active: false,
+            deletedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(webhookSubscriptions.id, input.id),
+              eq(webhookSubscriptions.userId, userId),
+              isNull(webhookSubscriptions.deletedAt)
+            )
           )
-        )
-        .returning({ id: webhookSubscriptions.id });
+          .returning({ id: webhookSubscriptions.id });
 
-      if (!deleted) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Webhook subscription not found",
-        });
-      }
+        if (!deleted) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Webhook subscription not found",
+          });
+        }
 
-      await Promise.all([
-        db
+        await tx
           .update(webhookSubscriptionSecrets)
           .set({
             isActive: false,
@@ -416,13 +431,15 @@ export const webhooksRouter = createTRPCRouter({
               eq(webhookSubscriptionSecrets.subscriptionId, deleted.id),
               eq(webhookSubscriptionSecrets.isActive, true)
             )
-          ),
-        db
+          );
+
+        await tx
           .update(webhookDeliveries)
           .set({
             status: "cancelled",
             errorMessage: "Subscription deleted",
             nextRetryAt: null,
+            lockedAt: null,
             updatedAt: now,
           })
           .where(
@@ -435,10 +452,12 @@ export const webhooksRouter = createTRPCRouter({
                 "delivering",
               ])
             )
-          ),
-      ]);
+          );
 
-      return { id: deleted.id, deleted: true };
+        return deleted.id;
+      });
+
+      return { id: deletedId, deleted: true };
     }),
 
   listDeliveries: protectedProcedure
@@ -537,7 +556,14 @@ export const webhooksRouter = createTRPCRouter({
         });
       }
 
-      if (delivery.status === "delivering") {
+      const now = new Date();
+      const staleBefore = new Date(now.getTime() - DEFAULT_DELIVERY_LEASE_MS);
+      const lockedAt = delivery.lockedAt ?? delivery.lastAttemptAt ?? null;
+      if (
+        delivery.status === "delivering" &&
+        lockedAt !== null &&
+        lockedAt > staleBefore
+      ) {
         throw new TRPCError({
           code: "CONFLICT",
           message: "This delivery is currently in progress",
@@ -601,13 +627,13 @@ export const webhooksRouter = createTRPCRouter({
         });
       }
 
-      const now = new Date();
       const [updated] = await db
         .update(webhookDeliveries)
         .set({
           status: "pending",
           secretId: activeSecret.id,
           nextRetryAt: null,
+          lockedAt: null,
           errorMessage: null,
           maxAttempts: Math.max(delivery.maxAttempts, delivery.attemptCount + 3),
           updatedAt: now,
@@ -616,12 +642,21 @@ export const webhooksRouter = createTRPCRouter({
           and(
             eq(webhookDeliveries.id, delivery.id),
             eq(webhookDeliveries.userId, userId),
-            inArray(webhookDeliveries.status, [
-              "failed",
-              "cancelled",
-              "retrying",
-              "pending",
-            ])
+            or(
+              inArray(webhookDeliveries.status, [
+                "failed",
+                "cancelled",
+                "retrying",
+                "pending",
+              ]),
+              and(
+                eq(webhookDeliveries.status, "delivering"),
+                or(
+                  isNull(webhookDeliveries.lockedAt),
+                  lte(webhookDeliveries.lockedAt, staleBefore)
+                )
+              )
+            )
           )
         )
         .returning({

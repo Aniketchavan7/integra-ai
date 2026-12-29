@@ -10,6 +10,8 @@ import {
 const SECRET_PREFIX = "whsec_";
 const ENCRYPTED_PREFIX = "enc:v1:";
 const DEFAULT_SIGNATURE_TOLERANCE_SECONDS = 300;
+const AES_256_GCM_IV_LENGTH = 12;
+const AES_256_GCM_AUTH_TAG_LENGTH = 16;
 
 export function maskWebhookSecret(secret: string): string {
   if (secret.length <= 14) {
@@ -29,13 +31,29 @@ export function generateWebhookSecret(): {
   };
 }
 
+/**
+ * Resolve the symmetric encryption key used for stored webhook signing secrets.
+ *
+ * Production requires a dedicated `WEBHOOK_ENCRYPTION_KEY` so rotating
+ * `BETTER_AUTH_SECRET` (auth sessions) never breaks decryption of existing
+ * webhook subscription secrets. See `docs/WEBHOOK_ENCRYPTION_ROTATION.md`.
+ */
 function resolveEncryptionKey(keyMaterial?: string): Buffer {
-  const raw =
-    keyMaterial?.trim() ||
-    process.env.WEBHOOK_ENCRYPTION_KEY?.trim() ||
-    process.env.BETTER_AUTH_SECRET?.trim();
+  const explicit = keyMaterial?.trim();
+  const dedicated = process.env.WEBHOOK_ENCRYPTION_KEY?.trim();
+  const isProduction = process.env.NODE_ENV === "production";
+  const fallback = isProduction
+    ? undefined
+    : process.env.BETTER_AUTH_SECRET?.trim();
+
+  const raw = explicit || dedicated || fallback;
 
   if (!raw) {
+    if (isProduction) {
+      throw new Error(
+        "WEBHOOK_ENCRYPTION_KEY is required in production for webhook secret encryption"
+      );
+    }
     throw new Error(
       "Missing WEBHOOK_ENCRYPTION_KEY or BETTER_AUTH_SECRET for webhook secret encryption"
     );
@@ -51,8 +69,10 @@ export function encryptWebhookSecret(
   keyMaterial?: string
 ): string {
   const key = resolveEncryptionKey(keyMaterial);
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const iv = randomBytes(AES_256_GCM_IV_LENGTH);
+  const cipher = createCipheriv("aes-256-gcm", key, iv, {
+    authTagLength: AES_256_GCM_AUTH_TAG_LENGTH,
+  });
   const ciphertext = Buffer.concat([
     cipher.update(plaintextSecret, "utf8"),
     cipher.final(),
@@ -87,7 +107,19 @@ export function decryptWebhookSecret(
   const tag = Buffer.from(tagB64, "base64url");
   const ciphertext = Buffer.from(dataB64, "base64url");
 
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  if (iv.length !== AES_256_GCM_IV_LENGTH) {
+    throw new Error("Invalid encrypted webhook secret IV length");
+  }
+
+  if (tag.length !== AES_256_GCM_AUTH_TAG_LENGTH) {
+    throw new Error(
+      "Invalid encrypted webhook secret authentication tag length"
+    );
+  }
+
+  const decipher = createDecipheriv("aes-256-gcm", key, iv, {
+    authTagLength: AES_256_GCM_AUTH_TAG_LENGTH,
+  });
   decipher.setAuthTag(tag);
   return Buffer.concat([
     decipher.update(ciphertext),

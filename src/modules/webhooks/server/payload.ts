@@ -2,6 +2,21 @@ import type { WebhookEventEnvelope, WebhookEventType } from "../schemas";
 
 const TRANSCRIPT_SECRET_KEY_PATTERN = /^(transcript.*|sourceEvidence)$/i;
 const TRANSCRIPT_PRESERVED_KEYS = new Set(["hasTranscript", "transcriptRedacted"]);
+export const PUBLIC_MEETING_FAILURE_REASON =
+  "Summary generation failed. Please retry.";
+
+const ALLOWED_PUBLIC_FAILURE_REASONS = new Set<string>([
+  PUBLIC_MEETING_FAILURE_REASON,
+  "Transcript is unavailable or invalid.",
+  "Transcript exceeded maximum supported size.",
+]);
+
+export function toPublicMeetingFailureReason(reason?: unknown): string {
+  if (typeof reason === "string" && ALLOWED_PUBLIC_FAILURE_REASONS.has(reason)) {
+    return reason;
+  }
+  return PUBLIC_MEETING_FAILURE_REASON;
+}
 
 export function buildWebhookEnvelope<TData extends Record<string, unknown>>(input: {
   id: string;

@@ -6,7 +6,10 @@ import { meetings, meetingTasks, meetingTaskSuggestions, meetingTaskAudit } from
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 import { canAssignToSelf, nextCompletion, summaryHash, taskInput, taskPriority, taskStatus } from "./task-logic";
 import { extractMeetingTasks } from "./task-extraction";
-import { emitTaskWebhookEvent } from "@/modules/webhooks/server/emit";
+import {
+  buildTaskWebhookIdempotencyKey,
+  emitTaskWebhookEvent,
+} from "@/modules/webhooks/server/emit";
 
 async function ownedMeeting(id: string, actor: string) {
   const [m] = await db.select({ id: meetings.id, summary: meetings.summary })
@@ -52,6 +55,10 @@ export const meetingTasksRouter = createTRPCRouter({
     await emitTaskWebhookEvent({
       eventType: "task.created",
       task,
+      idempotencyKey: buildTaskWebhookIdempotencyKey({
+        eventType: "task.created",
+        task,
+      }),
     });
     return task;
   }),
@@ -71,12 +78,17 @@ export const meetingTasksRouter = createTRPCRouter({
       changedBy: actor, updatedAt: new Date(),
     }).where(and(eq(meetingTasks.id, input.id), eq(meetingTasks.ownerId, actor))).returning();
     if (!task) throw new TRPCError({ code: "CONFLICT" });
+    const taskEventType =
+      row.task.status !== "completed" && task.status === "completed"
+        ? "task.completed"
+        : "task.updated";
     await emitTaskWebhookEvent({
-      eventType:
-        row.task.status !== "completed" && task.status === "completed"
-          ? "task.completed"
-          : "task.updated",
+      eventType: taskEventType,
       task,
+      idempotencyKey: buildTaskWebhookIdempotencyKey({
+        eventType: taskEventType,
+        task,
+      }),
     });
     return task;
   }),
@@ -88,6 +100,10 @@ export const meetingTasksRouter = createTRPCRouter({
     await emitTaskWebhookEvent({
       eventType: "task.deleted",
       task,
+      idempotencyKey: buildTaskWebhookIdempotencyKey({
+        eventType: "task.deleted",
+        task,
+      }),
     });
     return { id: task.id };
   }),
@@ -126,6 +142,10 @@ export const meetingTasksRouter = createTRPCRouter({
         await emitTaskWebhookEvent({
           eventType: "task.created",
           task: acceptedTask,
+          idempotencyKey: buildTaskWebhookIdempotencyKey({
+            eventType: "task.created",
+            task: acceptedTask,
+          }),
         });
       }
     }
