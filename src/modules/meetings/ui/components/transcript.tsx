@@ -39,6 +39,15 @@ interface Props {
   currentTimeMs?: number | null;
   onTimestampClick?: (timestampMs: number) => void;
   hasTranscript?: boolean;
+  searchFocusRequest?: number;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest("[contenteditable='true']"));
 }
 
 export const Transcript = ({
@@ -46,6 +55,7 @@ export const Transcript = ({
   currentTimeMs = null,
   onTimestampClick,
   hasTranscript,
+  searchFocusRequest = 0,
 }: Props) => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
@@ -77,7 +87,11 @@ export const Transcript = ({
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSpeakerId, setSelectedSpeakerId] = useState(ALL_SPEAKERS);
   const [autoScrollEnabled, setAutoScrollEnabled] = useState(true);
+  const [focusedSegmentPos, setFocusedSegmentPos] = useState<number>(-1);
+  const [segmentAnnouncement, setSegmentAnnouncement] = useState("");
   const activeSegmentRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const segmentRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
 
   const speakerOptions = useMemo(() => {
@@ -189,22 +203,72 @@ export const Transcript = ({
     });
   }, [activeSegmentIndex, activeSegmentMatchesFilters, autoScrollEnabled]);
 
+  useEffect(() => {
+    if (searchFocusRequest > 0) {
+      searchInputRef.current?.focus();
+    }
+  }, [searchFocusRequest]);
+
+  useEffect(() => {
+    setFocusedSegmentPos(-1);
+  }, [normalizedSearchQuery, selectedSpeakerId]);
+
+  useEffect(() => {
+    if (isPending || isError || filteredData.length === 0) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableElement(event.target)) return;
+
+      if (event.key !== "[" && event.key !== "]") return;
+
+      event.preventDefault();
+      const delta = event.key === "]" ? 1 : -1;
+      setFocusedSegmentPos((prev) => {
+        const nextPos =
+          prev < 0
+            ? delta > 0
+              ? 0
+              : filteredData.length - 1
+            : Math.min(filteredData.length - 1, Math.max(0, prev + delta));
+        const target = filteredData[nextPos];
+        if (target) {
+          const el = segmentRefs.current.get(target.index);
+          el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          el?.focus();
+          const ts = formatTranscriptTimestamp(target.item.start_ts);
+          setSegmentAnnouncement(
+            `Segment ${nextPos + 1} of ${filteredData.length}, ${target.item.user.name}${ts ? ` at ${ts}` : ""}`
+          );
+        }
+        return nextPos;
+      });
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [filteredData, isError, isPending]);
+
   return (
     <div className="bg-white rounded-lg border px-4 py-5 flex flex-col gap-y-4 w-full">
       <p className="text-sm font-medium">Transcript</p>
+      <span className="sr-only" aria-live="polite" aria-atomic="true">
+        {segmentAnnouncement}
+      </span>
 
       {!isPending && !isError && data?.length !== 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="relative">
               <Input
-                placeholder="Search Transcript"
+                ref={searchInputRef}
+                placeholder="Search Transcript (/)"
                 aria-label="Search transcript"
                 className="pl-7 h-9 w-[240px]"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
-              <SearchIcon className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
+              <SearchIcon className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
             </div>
 
             <Select
@@ -227,7 +291,11 @@ export const Transcript = ({
               </SelectContent>
             </Select>
 
-            <span className="text-sm text-muted-foreground" aria-live="polite">
+            <span
+              className="text-sm text-muted-foreground"
+              aria-live="polite"
+              aria-atomic="true"
+            >
               {hasActiveFilters
                 ? `Showing ${filteredData.length} of ${data.length} segments`
                 : `${data.length} segments`}
@@ -353,19 +421,33 @@ export const Transcript = ({
               </div>
             )}
 
-          {filteredData.map(({ item, index }) => {
+          {filteredData.map(({ item, index }, pos) => {
             const timestamp = formatTranscriptTimestamp(item.start_ts);
             const isActiveSegment = index === activeSegmentIndex;
+            const isKeyboardFocused = pos === focusedSegmentPos;
 
             return (
               <div
                 key={`${item.start_ts}-${index}`}
-                ref={isActiveSegment ? activeSegmentRef : null}
+                ref={(node) => {
+                  if (node) {
+                    segmentRefs.current.set(index, node);
+                  } else {
+                    segmentRefs.current.delete(index);
+                  }
+                  if (isActiveSegment) {
+                    activeSegmentRef.current = node;
+                  }
+                }}
+                tabIndex={-1}
                 aria-current={isActiveSegment ? "true" : undefined}
-                className={`flex flex-col gap-y-2 hover:bg-muted p-4 rounded-md border transition-colors ${
+                onFocus={() => setFocusedSegmentPos(pos)}
+                className={`flex flex-col gap-y-2 hover:bg-muted p-4 rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
                   isActiveSegment
                     ? "border-blue-500 bg-blue-50 ring-1 ring-blue-200"
-                    : ""
+                    : isKeyboardFocused
+                      ? "border-blue-300"
+                      : ""
                 }`}
               >
                 <div className="flex gap-x-2 items-center">

@@ -17,6 +17,7 @@ import {
   ShieldCheckIcon,
   ShieldAlertIcon,
   DownloadIcon,
+  KeyboardIcon,
   RefreshCwIcon,
 } from "lucide-react";
 
@@ -24,6 +25,13 @@ import { useTRPC } from "@/trpc/client";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { GeneratedAvatar } from "@/components/generated-avatar";
 import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -54,10 +62,31 @@ const VALID_TABS = new Set([
   "access",
 ]);
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest("[contenteditable='true']"));
+}
+
+const SHORTCUT_ITEMS: ReadonlyArray<{ keys: string; description: string }> = [
+  { keys: "/", description: "Focus transcript search" },
+  { keys: "[", description: "Previous transcript segment" },
+  { keys: "]", description: "Next transcript segment" },
+  { keys: "1–7", description: "Switch meeting tabs" },
+  { keys: "?", description: "Open keyboard shortcuts help" },
+];
+
+const TAB_TRIGGER_CLASS =
+  "text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset";
+
 export const CompletedState = ({ data }: Props) => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState("summary");
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [searchFocusRequest, setSearchFocusRequest] = useState(0);
   const [currentTimeMs, setCurrentTimeMs] = useState<number | null>(null);
   const [signedRecordingUrl, setSignedRecordingUrl] = useState<string | null>(
     null
@@ -71,6 +100,45 @@ export const CompletedState = ({ data }: Props) => {
       setActiveTab(requestedTab);
     }
   }, [data.agent]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableTarget(event.target)) return;
+
+      if (event.key === "?") {
+        event.preventDefault();
+        setShortcutsOpen((open) => !open);
+        return;
+      }
+
+      if (event.key === "/" && !data.transcriptPurgedAt) {
+        event.preventDefault();
+        setActiveTab("transcript");
+        setSearchFocusRequest((count) => count + 1);
+        return;
+      }
+
+      const tabByKey: Record<string, string> = {
+        "1": "summary",
+        "2": "transcript",
+        "3": "recording",
+        "4": "chat",
+        "5": "decisions",
+        "6": "risks",
+        "7": "access",
+      };
+      const targetTab = tabByKey[event.key];
+      if (targetTab) {
+        if (targetTab === "chat" && !data.agent) return;
+        event.preventDefault();
+        setActiveTab(targetTab);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [data.agent, data.transcriptPurgedAt]);
 
   const openRisksQuery = useQuery(
     trpc.meetings.getRisks.queryOptions({
@@ -308,6 +376,15 @@ export const CompletedState = ({ data }: Props) => {
 
   return (
     <div className="flex flex-col gap-y-4">
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {openRiskCount > 0
+          ? `${openRiskCount} open ${openRiskCount === 1 ? "risk" : "risks"} detected for this meeting.`
+          : ""}
+      </div>
+      <div className="sr-only" role="alert" aria-live="assertive" aria-atomic="true">
+        {recordingError ?? ""}
+      </div>
+
       {activeAlert && (
         <Alert className="bg-amber-50/70 border-amber-300">
           <ShieldAlertIcon className="size-4 text-amber-700" aria-hidden="true" />
@@ -342,74 +419,72 @@ export const CompletedState = ({ data }: Props) => {
         </Alert>
       )}
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <div className="bg-white rounded-lg border px-3">
-          <ScrollArea>
+        <div className="bg-white rounded-lg border px-3 flex items-center gap-2">
+          <ScrollArea className="flex-1 min-w-0">
             <TabsList className="p-0 bg-background justify-start rounded-none h-12">
-              <TabsTrigger
-                value="summary"
-                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
-              >
-                <BookOpenTextIcon />
+              <TabsTrigger value="summary" className={TAB_TRIGGER_CLASS}>
+                <BookOpenTextIcon aria-hidden="true" />
                 Summary
               </TabsTrigger>
 
-              <TabsTrigger
-                value="transcript"
-                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
-              >
-                <FileTextIcon />
+              <TabsTrigger value="transcript" className={TAB_TRIGGER_CLASS}>
+                <FileTextIcon aria-hidden="true" />
                 Transcript
               </TabsTrigger>
 
-              <TabsTrigger
-                value="recording"
-                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
-              >
-                <FileVideoIcon />
+              <TabsTrigger value="recording" className={TAB_TRIGGER_CLASS}>
+                <FileVideoIcon aria-hidden="true" />
                 Recording
               </TabsTrigger>
 
               <TabsTrigger
                 value="chat"
                 disabled={!data.agent}
-                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
+                className={TAB_TRIGGER_CLASS}
               >
-                <SparklesIcon />
+                <SparklesIcon aria-hidden="true" />
                 Ask AI
               </TabsTrigger>
 
-              <TabsTrigger
-                value="decisions"
-                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
-              >
-                <ListChecksIcon />
+              <TabsTrigger value="decisions" className={TAB_TRIGGER_CLASS}>
+                <ListChecksIcon aria-hidden="true" />
                 Decisions
               </TabsTrigger>
 
-              <TabsTrigger
-                value="risks"
-                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
-              >
-                <ShieldAlertIcon />
+              <TabsTrigger value="risks" className={TAB_TRIGGER_CLASS}>
+                <ShieldAlertIcon aria-hidden="true" />
                 Risks
                 {openRiskCount > 0 && (
-                  <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
+                  <Badge
+                    variant="secondary"
+                    className="ml-1 px-1.5 py-0 text-[10px]"
+                    aria-label={`${openRiskCount} open risks`}
+                  >
                     {openRiskCount}
                   </Badge>
                 )}
               </TabsTrigger>
 
-              <TabsTrigger
-                value="access"
-                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
-              >
-                <ShieldCheckIcon />
+              <TabsTrigger value="access" className={TAB_TRIGGER_CLASS}>
+                <ShieldCheckIcon aria-hidden="true" />
                 Access &amp; Audit
               </TabsTrigger>
             </TabsList>
 
             <ScrollBar orientation="horizontal" />
           </ScrollArea>
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="shrink-0 size-8"
+            onClick={() => setShortcutsOpen(true)}
+            aria-label="Show keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
+          >
+            <KeyboardIcon className="size-4" aria-hidden="true" />
+          </Button>
         </div>
 
         <TabsContent value="chat">
@@ -449,6 +524,7 @@ export const CompletedState = ({ data }: Props) => {
               currentTimeMs={currentTimeMs}
               onTimestampClick={handleTimestampClick}
               hasTranscript={data.hasTranscript}
+              searchFocusRequest={searchFocusRequest}
             />
           )}
         </TabsContent>
@@ -654,6 +730,36 @@ export const CompletedState = ({ data }: Props) => {
           </div>
         </TabsContent>
       </Tabs>
+
+      <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <KeyboardIcon className="size-4" aria-hidden="true" />
+              Keyboard shortcuts
+            </DialogTitle>
+            <DialogDescription>
+              Navigate completed meeting tabs and transcript segments quickly.
+              Shortcuts are disabled while typing in inputs.
+            </DialogDescription>
+          </DialogHeader>
+          <dl className="divide-y text-sm">
+            {SHORTCUT_ITEMS.map((item) => (
+              <div
+                key={item.keys}
+                className="flex items-center justify-between gap-4 py-2"
+              >
+                <dt className="text-muted-foreground">{item.description}</dt>
+                <dd>
+                  <kbd className="rounded border bg-muted px-2 py-0.5 font-mono text-xs font-medium">
+                    {item.keys}
+                  </kbd>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };
