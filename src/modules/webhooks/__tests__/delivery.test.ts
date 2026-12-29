@@ -1189,6 +1189,7 @@ describe("webhook publishing, signing, redaction, retries, rotation, and deletio
       id: "del_recover_1",
       eventId: "evt_recover_1",
       subscriptionId: "sub_recover_1",
+      secretId: null,
       userId: "user_1",
       status: "delivering",
       attemptCount: 1,
