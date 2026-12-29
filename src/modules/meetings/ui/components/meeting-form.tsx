@@ -133,7 +133,7 @@ export const MeetingForm = ({
       name: initialValues?.name ?? "",
       agentId: initialValues?.agentId ?? defaultAgent?.id ?? "",
       agenda: initialValues?.agenda ?? "",
-      scheduledAt: initialValues?.scheduledAt?.toISOString() ?? null,
+      scheduledAt: initialValues?.scheduledAt ?? null,
     },
   });
 
