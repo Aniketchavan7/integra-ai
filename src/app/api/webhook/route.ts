@@ -35,6 +35,7 @@ import {
 } from "@/modules/meetings/server/media-access";
 import { buildMeetingAgentInstructions } from "@/modules/meetings/utils/build-meeting-agent-instructions";
 import { verifyWebhookApiKey } from "@/lib/webhook-auth";
+import { emitMeetingWebhookEvent } from "@/modules/webhooks/server/emit";
 
 const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
 // Keep transcript evidence conservative; roughly 3,000 tokens at typical English density.
@@ -217,6 +218,16 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         ),
         voice: existingAgent.voice || "alloy",
       });
+
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.started",
+        meeting: {
+          ...existingMeeting,
+          status: "active",
+          startedAt,
+        },
+        idempotencyKey: `meeting.started:${existingMeeting.id}:${eventId}`,
+      });
     } catch (error) {
       // Restore eligibility for a retry unless the meeting has already moved on.
       await db.update(meetings)
@@ -265,13 +276,22 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    await db
+    const [endedMeeting] = await db
       .update(meetings)
       .set({
         status: "processing",
         endedAt: new Date(),
       })
-      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")));
+      .where(and(eq(meetings.id, meetingId), eq(meetings.status, "active")))
+      .returning();
+
+    if (endedMeeting) {
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.ended",
+        meeting: endedMeeting,
+        idempotencyKey: `meeting.ended:${endedMeeting.id}:${eventId}`,
+      });
+    }
   } else if (eventType === "call.transcription_ready") {
     const event = payload as CallTranscriptionReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -312,6 +332,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         },
       })
     );
+
+    await emitMeetingWebhookEvent({
+      eventType: "meeting.transcription_ready",
+      meeting: updatedMeeting,
+      idempotencyKey: `meeting.transcription_ready:${updatedMeeting.id}:${eventId}`,
+    });
   } else if (eventType === "call.recording_ready") {
     const event = payload as CallRecordingReadyEvent;
     const meetingId = event.call_cid?.split(":")[1]?.trim();
@@ -341,6 +367,12 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     if (!updatedMeeting) {
       return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
     }
+
+    await emitMeetingWebhookEvent({
+      eventType: "meeting.recording_ready",
+      meeting: updatedMeeting,
+      idempotencyKey: `meeting.recording_ready:${updatedMeeting.id}:${eventId}`,
+    });
   } else if (eventType === "message.new") {
     const event = payload as MessageNewEvent;
 
