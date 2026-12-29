@@ -24,6 +24,7 @@ import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/me
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
+import { getAskAiHistory } from "@/lib/ask-ai-history";
 import { streamChat } from "@/lib/stream-chat";
 import { shouldEndCallAfterParticipantLeft } from "@/modules/call/server/participant-left";
 import { fetchTranscriptText, parseTranscript } from "@/modules/meetings/server/fetch-transcript";
@@ -346,7 +347,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     const channelId = event.channel_id;
     const text = event.message?.text;
 
-    if (!userId || !channelId || !text) {
+    if (!userId || !channelId || !event.message || !text) {
       return NextResponse.json(
         { error: "Missing required field" },
         { status: 400 }
@@ -405,13 +406,13 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       const channel = streamChat.channel("messaging", channelId);
       await channel.watch();
 
-      const previousMessages = channel.state.messages
-        .slice(-5)
-        .filter((msg) => msg.text && msg.text.trim() !== "")
-        .map<ChatCompletionMessageParam>((message) => ({
-          role: message.user?.id === existingAgent.id ? "assistant" : "user",
-          content: message.text || "",
-        }));
+      const previousMessages = getAskAiHistory(
+        channel.state.messages,
+        event.message.id
+      ).map<ChatCompletionMessageParam>((message) => ({
+        role: message.user?.id === existingAgent.id ? "assistant" : "user",
+        content: message.text || "",
+      }));
 
       const GPTResponse = await openaiClient.chat.completions.create({
         messages: [
