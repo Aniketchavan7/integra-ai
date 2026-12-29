@@ -707,20 +707,6 @@ export function reconcileRiskAlert(
     nextRiskIds.length === originalNormalized.length &&
     nextRiskIds.every((id, idx) => id === originalNormalized[idx]);
 
-  if (idsEqual && alert.riskCount === nextRiskIds.length) {
-    return {
-      id: alert.id,
-      riskIds: alert.riskIds,
-      riskCount: alert.riskCount,
-      highestSeverity: alert.highestSeverity,
-      summary: alert.summary,
-      acknowledgedAt: alert.acknowledgedAt,
-      autoAcknowledged: false,
-      dedupKey: alert.dedupKey,
-      changed: false,
-    };
-  }
-
   const remainingOpenRisks = options.openRisks
     ? nextRiskIds
         .map((id) => openRiskMap.get(id))
@@ -739,6 +725,26 @@ export function reconcileRiskAlert(
     sortedRemaining.length > 0
       ? formatRiskAlertSummary(sortedRemaining, meetingLabel, deliveryMode)
       : alert.summary;
+
+  const changed =
+    !idsEqual ||
+    alert.riskCount !== nextRiskIds.length ||
+    alert.highestSeverity !== nextSeverity ||
+    alert.summary !== nextSummary;
+
+  if (!changed) {
+    return {
+      id: alert.id,
+      riskIds: alert.riskIds,
+      riskCount: alert.riskCount,
+      highestSeverity: alert.highestSeverity,
+      summary: alert.summary,
+      acknowledgedAt: alert.acknowledgedAt,
+      autoAcknowledged: false,
+      dedupKey: alert.dedupKey,
+      changed: false,
+    };
+  }
 
   const candidateDedupKey = buildRiskAlertDedupKey(nextRiskIds, deliveryMode);
   const dedupKey =
@@ -826,6 +832,63 @@ export async function reconcileMeetingRiskAlerts(
   }
 
   return { updatedCount, autoAcknowledgedCount };
+}
+
+export interface PersistRiskAlertDeps {
+  findLatestUnackedAlert: () => Promise<{ id: string; dedupKey: string } | null>;
+  hasDedupKeyConflict: (excludeAlertId: string, dedupKey: string) => Promise<boolean>;
+  updateUnackedAlert: (
+    alertId: string,
+    payload: PostMeetingRiskAlertPayload
+  ) => Promise<boolean>;
+  insertAlertIfAbsent: (payload: PostMeetingRiskAlertPayload) => Promise<boolean>;
+}
+
+/**
+ * Persist a post-meeting alert idempotently across retries and concurrent
+ * user acknowledgements:
+ * - For digest mode with an existing unacknowledged alert whose dedupKey already
+ *   matches, treats the retry as a no-op (`alertCreated: false`).
+ * - Updates unacknowledged digest alerts only with an `acknowledgedAt IS NULL`
+ *   guard; if a concurrent acknowledgment claimed the row (`updated === false`),
+ *   falls back to inserting a fresh alert rather than overwriting.
+ */
+export async function persistPostMeetingRiskAlert(
+  deps: PersistRiskAlertDeps,
+  alertPayload: PostMeetingRiskAlertPayload | null
+): Promise<{ alertCreated: boolean; action: "none" | "deduped" | "updated_digest" | "inserted" }> {
+  if (!alertPayload) {
+    return { alertCreated: false, action: "none" };
+  }
+
+  if (alertPayload.deliveryMode === "digest") {
+    const existingUnackedAlert = await deps.findLatestUnackedAlert();
+    if (existingUnackedAlert) {
+      if (existingUnackedAlert.dedupKey === alertPayload.dedupKey) {
+        return { alertCreated: false, action: "deduped" };
+      }
+
+      const conflicting = await deps.hasDedupKeyConflict(
+        existingUnackedAlert.id,
+        alertPayload.dedupKey
+      );
+      if (!conflicting) {
+        const updated = await deps.updateUnackedAlert(
+          existingUnackedAlert.id,
+          alertPayload
+        );
+        if (updated) {
+          return { alertCreated: true, action: "updated_digest" };
+        }
+      }
+    }
+  }
+
+  const inserted = await deps.insertAlertIfAbsent(alertPayload);
+  return {
+    alertCreated: inserted,
+    action: inserted ? "inserted" : "deduped",
+  };
 }
 
 export interface RiskExtractionOutcome {

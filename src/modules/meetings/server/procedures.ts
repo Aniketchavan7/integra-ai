@@ -142,7 +142,8 @@ async function reconcileAlertsAfterRiskChange(
               eq(meetingRiskAlerts.userId, userId),
               eq(meetingRiskAlerts.meetingId, meetingId)
             )
-          ),
+          )
+          .for("update"),
       loadOpenMeetingRisks: async (userId, meetingId) =>
         tx
           .select({
