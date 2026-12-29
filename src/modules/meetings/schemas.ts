@@ -61,7 +61,7 @@ export const meetingsGetManySchema = z
     path: ["from"],
   });
 
-export const MAX_BULK_MEETING_IDS = 100;
+export const MAX_BULK_MEETING_IDS = 25;
 
 export const bulkCancelMeetingsSchema = z.object({
   ids: z
@@ -79,6 +79,10 @@ export const bulkDeleteMeetingsSchema = z.object({
     .max(MAX_BULK_MEETING_IDS, {
       message: `Select at most ${MAX_BULK_MEETING_IDS} meetings per batch`,
     }),
-  confirmPermanentDelete: z.boolean().optional(),
+  confirmPermanentDelete: z.literal(true, {
+    errorMap: () => ({
+      message: "Permanent meeting deletion requires explicit confirmation.",
+    }),
+  }),
   reason: z.string().trim().max(500).optional(),
 });

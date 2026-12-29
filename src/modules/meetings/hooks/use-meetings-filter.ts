@@ -32,7 +32,7 @@ export const useMeetingsFilters = () => {
 
   const setFilters: typeof setQueryStates = (values, options) => {
     return setQueryStates((old) => {
-      return resolveMeetingsFilterUpdate(old as unknown as MeetingsFilterState, values as unknown as Partial<MeetingsFilterState>);
+      return resolveMeetingsFilterUpdate<MeetingStatus>(old, values);
     }, options);
   };
 

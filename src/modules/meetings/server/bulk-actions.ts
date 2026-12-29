@@ -8,6 +8,7 @@ import type {
 import type { DeletionRequestRecord } from "@/modules/retention/server/deletion-executor";
 
 import { redactSignedUrlsInText } from "./media-access";
+import { MAX_BULK_MEETING_IDS } from "../schemas";
 
 export type BulkOutcomeStatus = "success" | "skipped" | "failed";
 
@@ -147,6 +148,12 @@ export async function bulkCancelMeetings<
   if (uniqueIds.length === 0) {
     return buildResult(input.ids.length, 0, duplicateCount, []);
   }
+  if (uniqueIds.length > MAX_BULK_MEETING_IDS) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `Select at most ${MAX_BULK_MEETING_IDS} meetings per batch`,
+    });
+  }
 
   const foundMeetings = await deps.getMeetingsByIds(uniqueIds, input.userId);
   const byId = new Map<string, TMeeting>();
@@ -249,9 +256,22 @@ export async function bulkDeleteMeetings<
     reason?: string;
   }
 ): Promise<BulkActionResult> {
+  if (input.confirmPermanentDelete !== true) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Permanent meeting deletion requires explicit confirmation.",
+    });
+  }
+
   const { uniqueIds, duplicateCount } = normalizeBatchMeetingIds(input.ids);
   if (uniqueIds.length === 0) {
     return buildResult(input.ids.length, 0, duplicateCount, []);
+  }
+  if (uniqueIds.length > MAX_BULK_MEETING_IDS) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `Select at most ${MAX_BULK_MEETING_IDS} meetings per batch`,
+    });
   }
 
   const items: BulkItemOutcome[] = [];

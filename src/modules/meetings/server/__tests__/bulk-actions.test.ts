@@ -18,11 +18,16 @@ import {
   normalizeBatchMeetingIds,
   type BulkCancelMeetingSnapshot,
 } from "../bulk-actions";
-import { bulkCancelMeetingsSchema, bulkDeleteMeetingsSchema } from "../../schemas";
+import {
+  bulkCancelMeetingsSchema,
+  bulkDeleteMeetingsSchema,
+  MAX_BULK_MEETING_IDS,
+} from "../../schemas";
 import {
   countUpcomingSelected,
   extractSelectedIds,
   formatBulkSummaryMessage,
+  getSelectionResetKey,
   isBulkBarVisible,
   reconcileRowSelectionAfterBatch,
 } from "../../utils/bulk-selection";
@@ -296,13 +301,45 @@ describe("bulk meeting cancel & delete (#329)", () => {
       "1 deleted, 1 skipped, 1 failed"
     );
 
-    const noConfirmResult = await bulkDeleteMeetings(harness.deleteDeps, {
-      userId: "user-1",
-      ids: ["m-hold"],
-      confirmPermanentDelete: false,
-    });
-    assert.equal(noConfirmResult.failedCount, 1);
-    assert.equal(noConfirmResult.items[0].code, "confirmation_required");
+    const requestsBefore = harness.deletionRequests.length;
+    await assert.rejects(
+      () =>
+        bulkDeleteMeetings(harness.deleteDeps, {
+          userId: "user-1",
+          ids: ["m-hold"],
+          confirmPermanentDelete: false,
+        }),
+      /explicit confirmation/i
+    );
+    assert.equal(harness.deletionRequests.length, requestsBefore);
+
+    assert.throws(() =>
+      bulkDeleteMeetingsSchema.parse({
+        ids: ["m1"],
+        confirmPermanentDelete: false,
+      })
+    );
+    assert.throws(() =>
+      bulkDeleteMeetingsSchema.parse({
+        ids: Array.from({ length: MAX_BULK_MEETING_IDS + 1 }, (_, i) => `m-${i}`),
+        confirmPermanentDelete: true,
+      })
+    );
+    assert.throws(() =>
+      bulkCancelMeetingsSchema.parse({
+        ids: Array.from({ length: MAX_BULK_MEETING_IDS + 1 }, (_, i) => `m-${i}`),
+      })
+    );
+    await assert.rejects(
+      () =>
+        bulkDeleteMeetings(harness.deleteDeps, {
+          userId: "user-1",
+          ids: Array.from({ length: MAX_BULK_MEETING_IDS + 1 }, (_, i) => `m-${i}`),
+          confirmPermanentDelete: true,
+        }),
+      /at most 25 meetings per batch/i
+    );
+    assert.equal(MAX_BULK_MEETING_IDS, 25);
   });
 
   it("deduplicates repeated IDs and handles empty selections safely", async () => {
@@ -402,8 +439,53 @@ describe("bulk meeting cancel & delete (#329)", () => {
     assert.ok(columnSrc.includes("e.stopPropagation()"));
     assert.ok(viewSrc.includes('aria-label="Bulk meeting actions"'));
     assert.ok(viewSrc.includes("confirmPermanentDelete: true"));
+    assert.ok(viewSrc.includes("getSelectionResetKey(filters)"));
+    assert.ok(viewSrc.includes("setRowSelection({})"));
+    assert.ok(viewSrc.includes("MAX_BULK_MEETING_IDS"));
     assert.ok(viewSrc.includes("trpc.meetings.bulkCancel.mutationOptions"));
     assert.ok(viewSrc.includes("trpc.meetings.bulkDelete.mutationOptions"));
     assert.ok(!agentsViewSrc.includes("rowSelection"));
+
+    const keyBase = getSelectionResetKey({
+      search: "",
+      status: null,
+      agentId: null,
+      from: null,
+      to: null,
+      page: 1,
+    });
+    assert.notEqual(
+      getSelectionResetKey({
+        search: "q",
+        status: null,
+        agentId: null,
+        from: null,
+        to: null,
+        page: 1,
+      }),
+      keyBase
+    );
+    assert.notEqual(
+      getSelectionResetKey({
+        search: "",
+        status: "upcoming",
+        agentId: null,
+        from: null,
+        to: null,
+        page: 1,
+      }),
+      keyBase
+    );
+    assert.notEqual(
+      getSelectionResetKey({
+        search: "",
+        status: null,
+        agentId: null,
+        from: null,
+        to: null,
+        page: 2,
+      }),
+      keyBase
+    );
   });
 });

@@ -74,6 +74,24 @@ export function isBulkBarVisible(selectedIds: readonly string[]): boolean {
   return selectedIds.length > 0;
 }
 
+export function getSelectionResetKey(filters: {
+  search: string;
+  status: string | null;
+  agentId: string | null;
+  from: string | null;
+  to: string | null;
+  page: number;
+}): string {
+  return JSON.stringify([
+    filters.search,
+    filters.status ?? "",
+    filters.agentId ?? "",
+    filters.from ?? "",
+    filters.to ?? "",
+    filters.page,
+  ]);
+}
+
 export function formatBulkSummaryMessage(
   action: "cancel" | "delete",
   result: Pick<

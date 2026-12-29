@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useMutation, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import type { RowSelectionState } from "@tanstack/react-table";
@@ -28,11 +28,13 @@ import { DataPagination } from "@/components/data-pagination";
 
 import { columns } from "../components/column";
 import { useMeetingsFilters } from "../../hooks/use-meetings-filter";
+import { MAX_BULK_MEETING_IDS } from "../../schemas";
 import {
   type BulkSelectionBatchSummary,
   countUpcomingSelected,
   extractSelectedIds,
   formatBulkSummaryMessage,
+  getSelectionResetKey,
   isBulkBarVisible,
   reconcileRowSelectionAfterBatch,
 } from "../../utils/bulk-selection";
@@ -84,6 +86,13 @@ const MeetingsList = () => {
     () => extractSelectedIds(rowSelection),
     [rowSelection]
   );
+  const exceedsBatchLimit = selectedIds.length > MAX_BULK_MEETING_IDS;
+  const selectionResetKey = getSelectionResetKey(filters);
+
+  useEffect(() => {
+    setRowSelection({});
+  }, [selectionResetKey]);
+
   const upcomingSelectedCount = useMemo(
     () => countUpcomingSelected(selectedIds, data.items),
     [selectedIds, data.items]
@@ -148,7 +157,12 @@ const MeetingsList = () => {
   const isBatchPending = bulkCancel.isPending || bulkDelete.isPending;
 
   const handleBulkCancel = () => {
-    if (isBatchPending || submittingRef.current || selectedIds.length === 0) {
+    if (
+      isBatchPending ||
+      submittingRef.current ||
+      selectedIds.length === 0 ||
+      exceedsBatchLimit
+    ) {
       return;
     }
     submittingRef.current = true;
@@ -156,7 +170,12 @@ const MeetingsList = () => {
   };
 
   const handleBulkDelete = async () => {
-    if (isBatchPending || submittingRef.current || selectedIds.length === 0) {
+    if (
+      isBatchPending ||
+      submittingRef.current ||
+      selectedIds.length === 0 ||
+      exceedsBatchLimit
+    ) {
       return;
     }
     const ok = await confirmBulkDelete();
@@ -275,12 +294,19 @@ const MeetingsList = () => {
           aria-label="Bulk meeting actions"
           className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex flex-wrap items-center gap-2 rounded-lg border bg-background/95 px-4 py-2.5 shadow-lg backdrop-blur"
         >
-          <Badge variant="secondary">{selectedIds.length} selected</Badge>
+          <Badge variant="secondary">
+            {selectedIds.length} / {MAX_BULK_MEETING_IDS} selected
+          </Badge>
+          {exceedsBatchLimit && (
+            <span className="text-xs text-destructive">
+              Select at most {MAX_BULK_MEETING_IDS} per batch
+            </span>
+          )}
           <Button
             type="button"
             size="sm"
             variant="outline"
-            disabled={isBatchPending}
+            disabled={isBatchPending || exceedsBatchLimit}
             onClick={handleBulkCancel}
           >
             {bulkCancel.isPending ? (
@@ -294,7 +320,7 @@ const MeetingsList = () => {
             type="button"
             size="sm"
             variant="destructive"
-            disabled={isBatchPending}
+            disabled={isBatchPending || exceedsBatchLimit}
             onClick={() => void handleBulkDelete()}
           >
             {bulkDelete.isPending ? (
