@@ -99,6 +99,40 @@ const STEP_LABELS: Record<keyof DeletionStepStates, string> = {
   database: "Database",
 };
 
+interface QueryErrorAlertProps {
+  title: string;
+  message: string;
+  isRetrying: boolean;
+  onRetry: () => void;
+}
+
+const QueryErrorAlert = ({
+  title,
+  message,
+  isRetrying,
+  onRetry,
+}: QueryErrorAlertProps) => (
+  <Alert variant="destructive">
+    <AlertTriangleIcon className="size-4" />
+    <AlertTitle>{title}</AlertTitle>
+    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+      <span>{message}</span>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        onClick={onRetry}
+        disabled={isRetrying}
+      >
+        <RefreshCwIcon
+          className={isRetrying ? "size-3.5 animate-spin" : "size-3.5"}
+        />
+        {isRetrying ? "Retrying..." : "Retry"}
+      </Button>
+    </AlertDescription>
+  </Alert>
+);
+
 export const RetentionSettingsSection = () => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
@@ -458,6 +492,22 @@ export const RetentionSettingsSection = () => {
               </div>
             </div>
 
+            {previewQuery.isPending && (
+              <p className="text-sm text-muted-foreground">
+                Loading retention sweep preview...
+              </p>
+            )}
+            {previewQuery.isError && (
+              <QueryErrorAlert
+                title="Unable to load retention sweep preview"
+                message={
+                  previewQuery.error.message ||
+                  "The number of meetings affected by the next sweep could not be loaded."
+                }
+                isRetrying={previewQuery.isFetching}
+                onRetry={() => void previewQuery.refetch()}
+              />
+            )}
             {previewQuery.data && (
               <Alert>
                 <ShieldAlertIcon className="size-4" />
@@ -520,14 +570,27 @@ export const RetentionSettingsSection = () => {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
+          {requestsQuery.isError && (
+            <QueryErrorAlert
+              title="Unable to load deletion requests"
+              message={
+                requestsQuery.error.message ||
+                "Deletion requests could not be loaded. Some may still be pending."
+              }
+              isRetrying={requestsQuery.isFetching}
+              onRetry={() => void requestsQuery.refetch()}
+            />
+          )}
           {requestsQuery.isPending ? (
             <p className="text-sm text-muted-foreground">
               Loading deletion requests...
             </p>
           ) : !requestsQuery.data?.length ? (
-            <p className="text-sm text-muted-foreground">
-              No deletion requests recorded yet.
-            </p>
+            !requestsQuery.isError && (
+              <p className="text-sm text-muted-foreground">
+                No deletion requests recorded yet.
+              </p>
+            )
           ) : (
             requestsQuery.data.map((req) => {
               const steps = req.stepStates as DeletionStepStates;
@@ -632,14 +695,27 @@ export const RetentionSettingsSection = () => {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-2">
+          {exportsQuery.isError && (
+            <QueryErrorAlert
+              title="Unable to load export requests"
+              message={
+                exportsQuery.error.message ||
+                "Export requests could not be loaded. Some may still be in progress."
+              }
+              isRetrying={exportsQuery.isFetching}
+              onRetry={() => void exportsQuery.refetch()}
+            />
+          )}
           {exportsQuery.isPending ? (
             <p className="text-sm text-muted-foreground">
               Loading export requests...
             </p>
           ) : !exportsQuery.data?.length ? (
-            <p className="text-sm text-muted-foreground">
-              No export requests yet.
-            </p>
+            !exportsQuery.isError && (
+              <p className="text-sm text-muted-foreground">
+                No export requests yet.
+              </p>
+            )
           ) : (
             exportsQuery.data.map((exp) => (
               <div
