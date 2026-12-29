@@ -21,6 +21,7 @@ import {
   webhookEvents,
 } from "@/db/schema";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
+import { openaiModels } from "@/lib/openai-models";
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
@@ -428,7 +429,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
           ...previousMessages,
           { role: "user", content: text },
         ],
-        model: "gpt-4o",
+        model: openaiModels.chat,
       });
 
       const GPTResponseText = GPTResponse.choices[0].message.content;
