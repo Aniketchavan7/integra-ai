@@ -197,7 +197,7 @@ export const drizzleWebhookStore: WebhookDeliveryStore = {
       .where(
         and(
           inArray(webhookDeliveries.id, deliveryIds),
-          eq(webhookDeliveries.status, "pending")
+          inArray(webhookDeliveries.status, ["pending", "retrying"])
         )
       );
   },

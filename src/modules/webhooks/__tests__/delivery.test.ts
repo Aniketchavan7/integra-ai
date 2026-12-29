@@ -256,7 +256,7 @@ class InMemoryWebhookStore implements WebhookDeliveryStore {
   ): Promise<void> {
     for (const id of deliveryIds) {
       const row = this.deliveries.get(id);
-      if (row && row.status === "pending") {
+      if (row && (row.status === "pending" || row.status === "retrying")) {
         row.status = "failed";
         row.errorMessage = errorMessage;
         row.nextRetryAt = null;
@@ -1164,5 +1164,99 @@ describe("webhook publishing, signing, redaction, retries, rotation, and deletio
     assert.equal(retry.created, false);
     assert.equal(store.events.size, 1);
     assert.equal(store.deliveries.size, 1);
+  });
+
+  it("marks reclaimed retrying deliveries as failed if recovery enqueue throws", async () => {
+    const store = new InMemoryWebhookStore();
+    store.addSubscription({
+      id: "sub_recover_fail",
+      userId: "user_1",
+      url: "https://recover.example.com/hook",
+      events: ["meeting.completed"],
+    });
+    const created = new Date("2026-12-28T10:00:00.000Z");
+    const now = new Date("2026-12-28T10:30:00.000Z");
+    store.events.set("evt_recover_1", {
+      id: "evt_recover_1",
+      userId: "user_1",
+      eventType: "meeting.completed",
+      resourceType: "meeting",
+      resourceId: "mtg_r1",
+      idempotencyKey: "meeting.completed:mtg_r1:1",
+      payload: { id: "evt_recover_1", type: "meeting.completed", data: {} },
+    });
+    store.deliveries.set("del_recover_1", {
+      id: "del_recover_1",
+      eventId: "evt_recover_1",
+      subscriptionId: "sub_recover_1",
+      userId: "user_1",
+      status: "delivering",
+      attemptCount: 1,
+      maxAttempts: 5,
+      idempotencyKey: "evt_recover_1:sub_recover_1",
+      nextRetryAt: null,
+      lastAttemptAt: created,
+      lockedAt: created,
+      deliveredAt: null,
+      responseStatus: null,
+      responseBodyPreview: null,
+      errorMessage: null,
+      requestDurationMs: null,
+      createdAt: created,
+      updatedAt: created,
+    });
+
+    const summary = await recoverStaleWebhookDeliveries({
+      store,
+      now: () => now,
+      enqueueDeliveries: async () => {
+        throw new Error("Inngest unavailable");
+      },
+    });
+
+    assert.equal(summary.reclaimedDelivering, 1);
+    const row = store.deliveries.get("del_recover_1")!;
+    assert.equal(row.status, "failed");
+    assert.equal(row.lockedAt, null);
+    assert.equal(row.nextRetryAt, null);
+  });
+
+  it("preserves transcriptRedacted=true when media policy disallows transcripts even if subscription sets includeTranscript", () => {
+    const data = applyMediaPolicyToMeetingWebhookData({
+      eventType: "meeting.completed",
+      meeting: {
+        id: "mtg_pol_1",
+        userId: "user_1",
+        name: "Policy Sync",
+        status: "completed",
+        agentId: "agent_1",
+        scheduledAt: null,
+        startedAt: null,
+        endedAt: null,
+        summary: "Done",
+        recordingUrl: "https://cdn.example.com/rec.mp4",
+        transcriptUrl: "https://cdn.example.com/tr.jsonl",
+        updatedAt: new Date("2026-12-28T15:00:00.000Z"),
+      },
+      policy: {
+        allowRecording: true,
+        allowTranscript: false,
+        ttlSeconds: 300,
+        policyVersion: 2,
+        revokedAt: null,
+      },
+    });
+
+    assert.equal(data.hasTranscript, true);
+    assert.equal(data.transcriptUrl, null);
+    assert.equal(data.transcriptRedacted, true);
+
+    const delivered = buildDeliveredPayload(
+      { id: "evt_pol_1", type: "meeting.completed", data },
+      { includeTranscript: true }
+    );
+    const deliveredData = delivered.data as Record<string, unknown>;
+    assert.equal(deliveredData.transcriptUrl, null);
+    assert.equal(deliveredData.transcriptRedacted, true);
   });
 });

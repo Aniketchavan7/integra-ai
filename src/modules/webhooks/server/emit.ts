@@ -160,6 +160,7 @@ export function applyMediaPolicyToMeetingWebhookData(params: {
     // Included only when meeting media policy allows transcripts; `buildDeliveredPayload`
     // additionally redacts unless the subscription sets `includeTranscript: true`.
     transcriptUrl: transcriptAllowed ? rawTranscriptUrl : null,
+    transcriptRedacted: hasTranscript && !transcriptAllowed,
     failureReason:
       eventType === "meeting.failed"
         ? toPublicMeetingFailureReason(params.failureReason)

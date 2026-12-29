@@ -97,7 +97,9 @@ export function buildDeliveredPayload(
     ) {
       const dataObj = cloned.data as Record<string, unknown>;
       if ("hasTranscript" in dataObj || "transcriptUrl" in dataObj || "transcriptText" in dataObj) {
-        dataObj.transcriptRedacted = false;
+        if (dataObj.transcriptRedacted !== true) {
+          dataObj.transcriptRedacted = false;
+        }
       }
     }
     return cloned;
