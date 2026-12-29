@@ -74,6 +74,7 @@ import {
 import {
   buildRiskUpdate,
   DEFAULT_RISK_ALERT_PREFERENCES,
+  reconcileMeetingRiskAlerts,
   RISK_CATEGORIES,
   RISK_SEVERITIES,
   RISK_STATUSES,
@@ -93,6 +94,102 @@ const decisionItemSelection = {
     image: user.image,
   },
 };
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function reconcileAlertsAfterRiskChange(
+  tx: DbTransaction,
+  params: {
+    userId: string;
+    meetingId: string;
+    closedOrDeletedRiskIds?: readonly string[];
+  }
+) {
+  const [meeting] = await tx
+    .select({ name: meetings.name })
+    .from(meetings)
+    .where(
+      and(eq(meetings.id, params.meetingId), eq(meetings.userId, params.userId))
+    );
+
+  if (!meeting) {
+    return;
+  }
+
+  const [prefRow] = await tx
+    .select({ digestOnly: riskAlertPreferences.digestOnly })
+    .from(riskAlertPreferences)
+    .where(eq(riskAlertPreferences.userId, params.userId));
+
+  await reconcileMeetingRiskAlerts(
+    {
+      loadMeetingAlerts: async (userId, meetingId) =>
+        tx
+          .select({
+            id: meetingRiskAlerts.id,
+            userId: meetingRiskAlerts.userId,
+            meetingId: meetingRiskAlerts.meetingId,
+            highestSeverity: meetingRiskAlerts.highestSeverity,
+            riskCount: meetingRiskAlerts.riskCount,
+            summary: meetingRiskAlerts.summary,
+            riskIds: meetingRiskAlerts.riskIds,
+            acknowledgedAt: meetingRiskAlerts.acknowledgedAt,
+            dedupKey: meetingRiskAlerts.dedupKey,
+          })
+          .from(meetingRiskAlerts)
+          .where(
+            and(
+              eq(meetingRiskAlerts.userId, userId),
+              eq(meetingRiskAlerts.meetingId, meetingId)
+            )
+          ),
+      loadOpenMeetingRisks: async (userId, meetingId) =>
+        tx
+          .select({
+            id: meetingRisks.id,
+            category: meetingRisks.category,
+            severity: meetingRisks.severity,
+            title: meetingRisks.title,
+            confidence: meetingRisks.confidence,
+            status: meetingRisks.status,
+          })
+          .from(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.userId, userId),
+              eq(meetingRisks.meetingId, meetingId),
+              eq(meetingRisks.status, "open")
+            )
+          ),
+      updateAlert: async (update) => {
+        await tx
+          .update(meetingRiskAlerts)
+          .set({
+            riskIds: update.riskIds,
+            riskCount: update.riskCount,
+            highestSeverity: update.highestSeverity,
+            summary: update.summary,
+            acknowledgedAt: update.acknowledgedAt,
+            dedupKey: update.dedupKey,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(meetingRiskAlerts.id, update.id),
+              eq(meetingRiskAlerts.userId, params.userId)
+            )
+          );
+      },
+    },
+    {
+      userId: params.userId,
+      meetingId: params.meetingId,
+      meetingName: meeting.name,
+      closedOrDeletedRiskIds: params.closedOrDeletedRiskIds,
+      digestOnly: prefRow?.digestOnly,
+    }
+  );
+}
 
 const meetingRiskSelection = {
   ...getTableColumns(meetingRisks),
@@ -696,24 +793,34 @@ export const meetingsRouter = createTRPCRouter({
       });
 
       try {
-        const [updatedRisk] = await db
-          .update(meetingRisks)
-          .set(fields)
-          .where(
-            and(
-              eq(meetingRisks.id, input.id),
-              eq(meetingRisks.userId, ctx.auth.user.id)
+        return await db.transaction(async (tx) => {
+          const [updatedRisk] = await tx
+            .update(meetingRisks)
+            .set(fields)
+            .where(
+              and(
+                eq(meetingRisks.id, input.id),
+                eq(meetingRisks.userId, ctx.auth.user.id)
+              )
             )
-          )
-          .returning();
+            .returning();
 
-        if (!updatedRisk) {
-          throw new TRPCError({
-            code: "NOT_FOUND",
-            message: "Risk finding not found",
+          if (!updatedRisk) {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Risk finding not found",
+            });
+          }
+
+          await reconcileAlertsAfterRiskChange(tx, {
+            userId: ctx.auth.user.id,
+            meetingId: updatedRisk.meetingId,
+            closedOrDeletedRiskIds:
+              updatedRisk.status !== "open" ? [updatedRisk.id] : [],
           });
-        }
-        return updatedRisk;
+
+          return updatedRisk;
+        });
       } catch (error) {
         if (isUniqueViolation(error)) {
           throw new TRPCError({
@@ -732,62 +839,82 @@ export const meetingsRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      const [existingRisk] = await db
-        .select()
-        .from(meetingRisks)
-        .where(
-          and(
-            eq(meetingRisks.id, input.id),
-            eq(meetingRisks.userId, ctx.auth.user.id)
+      return db.transaction(async (tx) => {
+        const [existingRisk] = await tx
+          .select()
+          .from(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
+          );
+
+        if (!existingRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+
+        const [updatedRisk] = await tx
+          .update(meetingRisks)
+          .set(buildRiskUpdate(existingRisk, { status: input.status }))
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
           )
-        );
+          .returning();
 
-      if (!existingRisk) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Risk finding not found",
-        });
-      }
+        if (!updatedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
 
-      const [updatedRisk] = await db
-        .update(meetingRisks)
-        .set(buildRiskUpdate(existingRisk, { status: input.status }))
-        .where(
-          and(
-            eq(meetingRisks.id, input.id),
-            eq(meetingRisks.userId, ctx.auth.user.id)
-          )
-        )
-        .returning();
+        if (updatedRisk.status !== "open") {
+          await reconcileAlertsAfterRiskChange(tx, {
+            userId: ctx.auth.user.id,
+            meetingId: updatedRisk.meetingId,
+            closedOrDeletedRiskIds: [updatedRisk.id],
+          });
+        }
 
-      if (!updatedRisk) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Risk finding not found",
-        });
-      }
-      return updatedRisk;
+        return updatedRisk;
+      });
     }),
   removeRisk: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
-      const [removedRisk] = await db
-        .delete(meetingRisks)
-        .where(
-          and(
-            eq(meetingRisks.id, input.id),
-            eq(meetingRisks.userId, ctx.auth.user.id)
+      return db.transaction(async (tx) => {
+        const [removedRisk] = await tx
+          .delete(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
           )
-        )
-        .returning();
+          .returning();
 
-      if (!removedRisk) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Risk finding not found",
+        if (!removedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+
+        await reconcileAlertsAfterRiskChange(tx, {
+          userId: ctx.auth.user.id,
+          meetingId: removedRisk.meetingId,
+          closedOrDeletedRiskIds: [removedRisk.id],
         });
-      }
-      return removedRisk;
+
+        return removedRisk;
+      });
     }),
   getRiskAlertPreferences: protectedProcedure.query(async ({ ctx }) => {
     const [existing] = await db

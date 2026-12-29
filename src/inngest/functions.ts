@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne } from "drizzle-orm";
 import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
@@ -409,33 +409,102 @@ export const meetingsProcessing = inngest.createFunction(
               .where(eq(riskAlertPreferences.userId, meetingContext.userId));
 
             const preferences = prefRow ?? DEFAULT_RISK_ALERT_PREFERENCES;
+            const alertSourceRisks = preferences.digestOnly
+              ? await tx
+                  .select({
+                    id: meetingRisks.id,
+                    category: meetingRisks.category,
+                    severity: meetingRisks.severity,
+                    title: meetingRisks.title,
+                    confidence: meetingRisks.confidence,
+                    status: meetingRisks.status,
+                  })
+                  .from(meetingRisks)
+                  .where(
+                    and(
+                      eq(meetingRisks.meetingId, event.data.meetingId),
+                      eq(meetingRisks.userId, meetingContext.userId),
+                      eq(meetingRisks.status, "open")
+                    )
+                  )
+              : inserted;
+
             const alertPayload = evaluatePostMeetingRiskAlert(
-              inserted,
+              alertSourceRisks,
               preferences,
               meetingContext.name
             );
 
             let alertCreated = false;
             if (alertPayload) {
-              const insertedAlerts = await tx
-                .insert(meetingRiskAlerts)
-                .values({
-                  meetingId: event.data.meetingId,
-                  userId: meetingContext.userId,
-                  highestSeverity: alertPayload.highestSeverity,
-                  riskCount: alertPayload.riskCount,
-                  summary: alertPayload.summary,
-                  riskIds: alertPayload.riskIds,
-                  dedupKey: alertPayload.dedupKey,
-                })
-                .onConflictDoNothing({
-                  target: [
-                    meetingRiskAlerts.meetingId,
-                    meetingRiskAlerts.dedupKey,
-                  ],
-                })
-                .returning({ id: meetingRiskAlerts.id });
-              alertCreated = insertedAlerts.length > 0;
+              if (alertPayload.deliveryMode === "digest") {
+                const [existingUnackedAlert] = await tx
+                  .select({
+                    id: meetingRiskAlerts.id,
+                    dedupKey: meetingRiskAlerts.dedupKey,
+                  })
+                  .from(meetingRiskAlerts)
+                  .where(
+                    and(
+                      eq(meetingRiskAlerts.meetingId, event.data.meetingId),
+                      eq(meetingRiskAlerts.userId, meetingContext.userId),
+                      isNull(meetingRiskAlerts.acknowledgedAt)
+                    )
+                  )
+                  .orderBy(desc(meetingRiskAlerts.createdAt))
+                  .limit(1);
+
+                if (existingUnackedAlert) {
+                  const [conflictingAlert] = await tx
+                    .select({ id: meetingRiskAlerts.id })
+                    .from(meetingRiskAlerts)
+                    .where(
+                      and(
+                        eq(meetingRiskAlerts.meetingId, event.data.meetingId),
+                        eq(meetingRiskAlerts.dedupKey, alertPayload.dedupKey),
+                        ne(meetingRiskAlerts.id, existingUnackedAlert.id)
+                      )
+                    )
+                    .limit(1);
+
+                  if (!conflictingAlert) {
+                    await tx
+                      .update(meetingRiskAlerts)
+                      .set({
+                        highestSeverity: alertPayload.highestSeverity,
+                        riskCount: alertPayload.riskCount,
+                        summary: alertPayload.summary,
+                        riskIds: alertPayload.riskIds,
+                        dedupKey: alertPayload.dedupKey,
+                        updatedAt: new Date(),
+                      })
+                      .where(eq(meetingRiskAlerts.id, existingUnackedAlert.id));
+                    alertCreated = true;
+                  }
+                }
+              }
+
+              if (!alertCreated) {
+                const insertedAlerts = await tx
+                  .insert(meetingRiskAlerts)
+                  .values({
+                    meetingId: event.data.meetingId,
+                    userId: meetingContext.userId,
+                    highestSeverity: alertPayload.highestSeverity,
+                    riskCount: alertPayload.riskCount,
+                    summary: alertPayload.summary,
+                    riskIds: alertPayload.riskIds,
+                    dedupKey: alertPayload.dedupKey,
+                  })
+                  .onConflictDoNothing({
+                    target: [
+                      meetingRiskAlerts.meetingId,
+                      meetingRiskAlerts.dedupKey,
+                    ],
+                  })
+                  .returning({ id: meetingRiskAlerts.id });
+                alertCreated = insertedAlerts.length > 0;
+              }
             }
 
             return { storedCount: inserted.length, alertCreated };

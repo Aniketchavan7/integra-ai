@@ -14,7 +14,10 @@ import {
   mapRiskEvidenceToTranscript,
   parseRiskExtraction,
   prepareAndDedupeRisks,
+  reconcileMeetingRiskAlerts,
+  reconcileRiskAlert,
   resolveRiskOwner,
+  type StoredRiskAlertRecord,
   type TranscriptSegment,
 } from "../risk-detection";
 
@@ -631,5 +634,241 @@ describe("extractAndStoreRisks provider failure isolation", () => {
       alertCreated: false,
       failed: false,
     });
+  });
+});
+
+describe("evaluatePostMeetingRiskAlert digestOnly support", () => {
+  const digestCandidates = [
+    {
+      id: "risk-1",
+      category: "blocker" as const,
+      severity: "critical" as const,
+      title: "Production database migrations blocked",
+      confidence: 0.94,
+      status: "open" as const,
+    },
+    {
+      id: "risk-2",
+      category: "owner_gap" as const,
+      severity: "high" as const,
+      title: "Billing reconciliation has no owner",
+      confidence: 0.85,
+      status: "open" as const,
+    },
+  ];
+
+  it("produces immediate deliveryMode when digestOnly is false and digest deliveryMode when true", () => {
+    const immediate = evaluatePostMeetingRiskAlert(
+      digestCandidates,
+      { ...DEFAULT_RISK_ALERT_PREFERENCES, digestOnly: false },
+      "Release Readiness"
+    );
+    const digest = evaluatePostMeetingRiskAlert(
+      digestCandidates,
+      { ...DEFAULT_RISK_ALERT_PREFERENCES, digestOnly: true },
+      "Release Readiness"
+    );
+
+    assert.ok(immediate);
+    assert.ok(digest);
+    assert.strictEqual(immediate.deliveryMode, "immediate");
+    assert.strictEqual(digest.deliveryMode, "digest");
+    assert.notStrictEqual(digest.dedupKey, immediate.dedupKey);
+    assert.ok(digest.summary.startsWith("Digest ("));
+    assert.ok(digest.summary.includes("blocker"));
+    assert.ok(digest.summary.includes("owner_gap"));
+    assert.deepStrictEqual(digest.riskIds, ["risk-1", "risk-2"]);
+    assert.strictEqual(digest.riskCount, 2);
+  });
+
+  it("keeps digest dedupKey deterministic across input ordering", () => {
+    const first = evaluatePostMeetingRiskAlert(
+      digestCandidates,
+      { ...DEFAULT_RISK_ALERT_PREFERENCES, digestOnly: true },
+      "Release Readiness"
+    );
+    const second = evaluatePostMeetingRiskAlert(
+      [...digestCandidates].reverse(),
+      { ...DEFAULT_RISK_ALERT_PREFERENCES, digestOnly: true },
+      "Release Readiness"
+    );
+
+    assert.ok(first && second);
+    assert.strictEqual(first.dedupKey, second.dedupKey);
+    assert.strictEqual(first.summary, second.summary);
+  });
+});
+
+describe("reconcileRiskAlert and reconcileMeetingRiskAlerts stale alert invalidation", () => {
+  const baseAlert: StoredRiskAlertRecord = {
+    id: "alert-1",
+    userId: "user-1",
+    meetingId: "meeting-1",
+    highestSeverity: "critical",
+    riskCount: 2,
+    summary: "2 critical-priority risks detected in Sprint Sync (top: DB outage risk)",
+    riskIds: ["risk-1", "risk-2"],
+    acknowledgedAt: null,
+    dedupKey: "orig-dedup-key",
+  };
+
+  it("removes resolved, dismissed, or deleted risk IDs while preserving still-open risks", () => {
+    const resolvedCase = reconcileRiskAlert(baseAlert, {
+      actorUserId: "user-1",
+      closedOrDeletedRiskIds: ["risk-1"],
+      openRisks: [
+        {
+          id: "risk-2",
+          category: "owner_gap",
+          severity: "high",
+          title: "Unowned QA checklist",
+          confidence: 0.88,
+          status: "open",
+        },
+      ],
+      meetingName: "Sprint Sync",
+      now: new Date("2026-12-29T10:00:00Z"),
+    });
+
+    assert.strictEqual(resolvedCase.changed, true);
+    assert.strictEqual(resolvedCase.autoAcknowledged, false);
+    assert.strictEqual(resolvedCase.acknowledgedAt, null);
+    assert.deepStrictEqual(resolvedCase.riskIds, ["risk-2"]);
+    assert.strictEqual(resolvedCase.riskCount, 1);
+    assert.strictEqual(resolvedCase.highestSeverity, "high");
+    assert.ok(resolvedCase.summary.includes("Unowned QA checklist"));
+
+    const dismissedCase = reconcileRiskAlert(baseAlert, {
+      actorUserId: "user-1",
+      closedOrDeletedRiskIds: ["risk-1"],
+      openRisks: [
+        {
+          id: "risk-1",
+          category: "blocker",
+          severity: "critical",
+          title: "DB outage risk",
+          confidence: 0.9,
+          status: "dismissed",
+        },
+        {
+          id: "risk-2",
+          category: "owner_gap",
+          severity: "high",
+          title: "Unowned QA checklist",
+          confidence: 0.88,
+          status: "open",
+        },
+      ],
+      meetingName: "Sprint Sync",
+    });
+
+    assert.deepStrictEqual(dismissedCase.riskIds, ["risk-2"]);
+    assert.strictEqual(dismissedCase.acknowledgedAt, null);
+  });
+
+  it("auto-acknowledges alerts with zero remaining open risks (resolved, dismissed, or deleted)", async () => {
+    const ackTime = new Date("2026-12-29T12:00:00Z");
+    const alerts: StoredRiskAlertRecord[] = [{ ...baseAlert }];
+    const updatedRows: StoredRiskAlertRecord[] = [];
+
+    const outcome = await reconcileMeetingRiskAlerts(
+      {
+        loadMeetingAlerts: async () => alerts,
+        loadOpenMeetingRisks: async () => [],
+        updateAlert: async (update) => {
+          updatedRows.push({
+            ...alerts[0],
+            riskIds: update.riskIds,
+            riskCount: update.riskCount,
+            highestSeverity: update.highestSeverity,
+            summary: update.summary,
+            acknowledgedAt: update.acknowledgedAt,
+            dedupKey: update.dedupKey,
+          });
+        },
+      },
+      {
+        userId: "user-1",
+        meetingId: "meeting-1",
+        meetingName: "Sprint Sync",
+        closedOrDeletedRiskIds: ["risk-1", "risk-2"],
+        now: ackTime,
+      }
+    );
+
+    assert.deepStrictEqual(outcome, { updatedCount: 1, autoAcknowledgedCount: 1 });
+    assert.strictEqual(updatedRows.length, 1);
+    assert.deepStrictEqual(updatedRows[0].riskIds, []);
+    assert.strictEqual(updatedRows[0].riskCount, 0);
+    assert.deepStrictEqual(updatedRows[0].acknowledgedAt, ackTime);
+  });
+
+  it("is idempotent on repeated invalidation and leaves unrelated users and alerts untouched", async () => {
+    const initialAck = new Date("2026-12-29T12:00:00Z");
+    const alreadyCleaned: StoredRiskAlertRecord = {
+      ...baseAlert,
+      riskIds: [],
+      riskCount: 0,
+      acknowledgedAt: initialAck,
+    };
+    const otherUserAlert: StoredRiskAlertRecord = {
+      ...baseAlert,
+      id: "alert-other-user",
+      userId: "user-2",
+    };
+    const unrelatedAlert: StoredRiskAlertRecord = {
+      ...baseAlert,
+      id: "alert-unrelated-open",
+      riskIds: ["risk-99"],
+      riskCount: 1,
+    };
+
+    const repeated = reconcileRiskAlert(alreadyCleaned, {
+      actorUserId: "user-1",
+      closedOrDeletedRiskIds: ["risk-1", "risk-2"],
+      openRisks: [],
+      meetingName: "Sprint Sync",
+      now: new Date("2026-12-29T13:00:00Z"),
+    });
+    assert.strictEqual(repeated.changed, false);
+    assert.strictEqual(repeated.autoAcknowledged, false);
+    assert.deepStrictEqual(repeated.acknowledgedAt, initialAck);
+
+    const otherUserResult = reconcileRiskAlert(otherUserAlert, {
+      actorUserId: "user-1",
+      closedOrDeletedRiskIds: ["risk-1", "risk-2"],
+      openRisks: [],
+      meetingName: "Sprint Sync",
+    });
+    assert.strictEqual(otherUserResult.changed, false);
+    assert.deepStrictEqual(otherUserResult.riskIds, ["risk-1", "risk-2"]);
+    assert.strictEqual(otherUserResult.acknowledgedAt, null);
+
+    let updateCount = 0;
+    await reconcileMeetingRiskAlerts(
+      {
+        loadMeetingAlerts: async () => [unrelatedAlert],
+        loadOpenMeetingRisks: async () => [
+          {
+            id: "risk-99",
+            category: "blocker",
+            severity: "critical",
+            title: "Still open blocker",
+            confidence: 0.9,
+            status: "open",
+          },
+        ],
+        updateAlert: async () => {
+          updateCount += 1;
+        },
+      },
+      {
+        userId: "user-1",
+        meetingId: "meeting-1",
+        meetingName: "Sprint Sync",
+        closedOrDeletedRiskIds: ["risk-1"],
+      }
+    );
+    assert.strictEqual(updateCount, 0);
   });
 });
