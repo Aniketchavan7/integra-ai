@@ -31,6 +31,7 @@ import {
   riskAlertPreferences,
   user,
 } from "@/db/schema";
+import { containsPattern } from "@/lib/like-pattern";
 import { streamVideo } from "@/lib/stream-video";
 import { generateAvatarUri } from "@/lib/avatar";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
@@ -1387,7 +1388,7 @@ export const meetingsRouter = createTRPCRouter({
 
       const conditions = and(
         eq(meetings.userId, ctx.auth.user.id),
-        search ? ilike(meetings.name, `%${search}%`) : undefined,
+        search ? ilike(meetings.name, containsPattern(search)) : undefined,
         status ? eq(meetings.status, status) : undefined,
         agentId ? eq(meetings.agentId, agentId) : undefined,
         from ? gte(meetings.createdAt, new Date(from)) : undefined,
