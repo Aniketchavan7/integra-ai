@@ -7,8 +7,10 @@ import {
   boolean,
   pgEnum,
   real,
-  index,
   integer,
+  bigint,
+  jsonb,
+  index,
   primaryKey,
   uniqueIndex,
   check,
@@ -245,3 +247,232 @@ export const meetingTaskAudit = pgTable("meeting_task_audit", {
   newValue: text("new_value"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
+
+export const meetingMediaAssetType = pgEnum("meeting_media_asset_type", [
+  "recording",
+  "transcript",
+]);
+
+export const meetingMediaAccessAction = pgEnum("meeting_media_access_action", [
+  "issue_url",
+  "download",
+  "transcript_view",
+]);
+
+export const meetingMediaAccessOutcome = pgEnum(
+  "meeting_media_access_outcome",
+  ["allowed", "denied"]
+);
+
+// Per-meeting media access policy (issue #219). Scoped to `userId` while
+// workspace membership is personal; `policyVersion` increments on every policy
+// change or revocation so previously minted signed URLs cannot be reused.
+export const meetingAccessPolicies = pgTable(
+  "meeting_access_policies",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    allowRecording: boolean("allow_recording").notNull().default(true),
+    allowTranscript: boolean("allow_transcript").notNull().default(true),
+    ttlSeconds: integer("ttl_seconds").notNull().default(300),
+    policyVersion: integer("policy_version").notNull().default(1),
+    revokedAt: timestamp("revoked_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("meeting_access_policies_meeting_idx").on(table.meetingId),
+    index("meeting_access_policies_user_idx").on(table.userId),
+    check(
+      "meeting_access_policies_ttl_range",
+      sql`${table.ttlSeconds} >= 60 AND ${table.ttlSeconds} <= 3600`
+    ),
+    check(
+      "meeting_access_policies_version_positive",
+      sql`${table.policyVersion} >= 1`
+    ),
+  ]
+);
+
+// Audit trail for recording/transcript access attempts (issue #219).
+// `meetingId` uses SET NULL so audit entries survive meeting deletion, while
+// `targetMeetingId` retains the requested meeting identifier. Signed URLs and
+// raw tokens are never stored here.
+export const meetingMediaAccessLogs = pgTable(
+  "meeting_media_access_logs",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id").references(() => meetings.id, {
+      onDelete: "set null",
+    }),
+    targetMeetingId: text("target_meeting_id").notNull(),
+    actorUserId: text("actor_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    assetType: meetingMediaAssetType("asset_type").notNull(),
+    action: meetingMediaAccessAction("action").notNull(),
+    outcome: meetingMediaAccessOutcome("outcome").notNull(),
+    denialReason: text("denial_reason"),
+    policyVersion: integer("policy_version"),
+    tokenId: text("token_id"),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("meeting_media_access_logs_target_meeting_created_idx").on(
+      table.targetMeetingId,
+      table.createdAt
+    ),
+    index("meeting_media_access_logs_actor_created_idx").on(
+      table.actorUserId,
+      table.createdAt
+    ),
+  ]
+);
+
+export const riskCategory = pgEnum("risk_category", [
+  "blocker",
+  "delivery_risk",
+  "owner_gap",
+  "repeated_concern",
+]);
+
+export const riskSeverity = pgEnum("risk_severity", [
+  "low",
+  "medium",
+  "high",
+  "critical",
+]);
+
+export const riskStatus = pgEnum("risk_status", [
+  "open",
+  "resolved",
+  "dismissed",
+]);
+
+export type RiskCategoryValue = (typeof riskCategory.enumValues)[number];
+export type RiskSeverityValue = (typeof riskSeverity.enumValues)[number];
+export type RiskStatusValue = (typeof riskStatus.enumValues)[number];
+
+// Structured post-meeting risk & blocker register (issue #221).
+// Scoped to `userId` (meeting owner) until organization workspaces merge.
+export const meetingRisks = pgTable(
+  "meeting_risks",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    category: riskCategory("category").notNull(),
+    severity: riskSeverity("severity").notNull().default("medium"),
+    status: riskStatus("status").notNull().default("open"),
+    title: text("title").notNull(),
+    description: text("description"),
+    ownerName: text("owner_name"),
+    ownerUserId: text("owner_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    sourceEvidence: text("source_evidence").notNull(),
+    sourceTimestampMs: bigint("source_timestamp_ms", { mode: "number" }),
+    confidence: real("confidence").notNull(),
+    dedupKey: text("dedup_key").notNull(),
+    resolvedAt: timestamp("resolved_at"),
+    dismissedAt: timestamp("dismissed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("meeting_risks_meeting_dedup_idx").on(
+      table.meetingId,
+      table.dedupKey
+    ),
+    index("meeting_risks_user_status_idx").on(table.userId, table.status),
+    index("meeting_risks_meeting_idx").on(table.meetingId),
+    check(
+      "meeting_risks_confidence_range",
+      sql`${table.confidence} >= 0 AND ${table.confidence} <= 1`
+    ),
+    check(
+      "meeting_risks_timestamp_non_negative",
+      sql`${table.sourceTimestampMs} IS NULL OR ${table.sourceTimestampMs} >= 0`
+    ),
+  ]
+);
+
+export const riskAlertPreferences = pgTable(
+  "risk_alert_preferences",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .unique()
+      .references(() => user.id, { onDelete: "cascade" }),
+    enabled: boolean("enabled").notNull().default(true),
+    inAppEnabled: boolean("in_app_enabled").notNull().default(true),
+    minSeverity: riskSeverity("min_severity").notNull().default("high"),
+    minConfidence: real("min_confidence").notNull().default(0.6),
+    categories: jsonb("categories")
+      .$type<RiskCategoryValue[]>()
+      .notNull()
+      .default(["blocker", "delivery_risk", "owner_gap", "repeated_concern"]),
+    digestOnly: boolean("digest_only").notNull().default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    check(
+      "risk_alert_preferences_confidence_range",
+      sql`${table.minConfidence} >= 0 AND ${table.minConfidence} <= 1`
+    ),
+  ]
+);
+
+export const meetingRiskAlerts = pgTable(
+  "meeting_risk_alerts",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    highestSeverity: riskSeverity("highest_severity").notNull(),
+    riskCount: integer("risk_count").notNull(),
+    summary: text("summary").notNull(),
+    riskIds: jsonb("risk_ids").$type<string[]>().notNull().default([]),
+    acknowledgedAt: timestamp("acknowledged_at"),
+    dedupKey: text("dedup_key").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("meeting_risk_alerts_meeting_dedup_idx").on(
+      table.meetingId,
+      table.dedupKey
+    ),
+    index("meeting_risk_alerts_user_ack_idx").on(
+      table.userId,
+      table.acknowledgedAt
+    ),
+  ]
+);

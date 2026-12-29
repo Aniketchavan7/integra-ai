@@ -42,7 +42,7 @@ The repository's lint script is `next lint`; if it fails because of the installe
 
 In Vercel, open the project and go to **Settings → Environment Variables**. Add the variables below for the **Production** environment. Add Preview or Development values separately only if those deployments should use separate service resources.
 
-The names below match the root `env.example` exactly (16 entries). The value examples are deliberately placeholders; use the credentials issued by each provider.
+The names below match the root `env.example`. The value examples are deliberately placeholders; use the credentials issued by each provider.
 
 | Variable | Scope | Production configuration |
 |---|---|---|
@@ -60,8 +60,14 @@ The names below match the root `env.example` exactly (16 entries). The value exa
 | `NEXT_PUBLIC_STREAM_CHAT_API_KEY` | Public | Stream Chat API key. The `NEXT_PUBLIC_` prefix exposes it to browser code. |
 | `STREAM_CHAT_SECRET_KEY` | Server secret | Secret for the same Stream app; used for server-side Chat operations. |
 | `OPENAI_API_KEY` | Server secret | Production OpenAI API key used by the webhook and Inngest summarization function. |
+| `OPENAI_SUMMARY_MODEL` | Optional, server | Meeting summaries (default `gpt-4o`). |
+| `OPENAI_DECISION_MODEL` | Optional, server | Decision extraction (default `gpt-4o`). |
+| `OPENAI_CHAT_MODEL` | Optional, server | Ask AI in the chat webhook (default `gpt-4o`). |
+| `OPENAI_EXTRACTION_MODEL` | Optional, server | Follow-up task extraction (default `gpt-4o-mini`). |
 | `INNGEST_SIGNING_KEY` | Server secret | Signing key for the production Inngest environment. Configure it in Inngest Cloud and Vercel. |
 | `NEXT_PUBLIC_APP_URL` | Public | The deployed HTTPS origin, e.g. `https://integra.example.com`; used by the application for server-side tRPC URL configuration. |
+
+Each model override is independent. Unset, empty, or whitespace-only values use the defaults above.
 
 Only the three `NEXT_PUBLIC_*` variables are intended to be exposed to the browser. Never add a secret, token, database URL, OAuth client secret, or signing key under a `NEXT_PUBLIC_*` name.
 

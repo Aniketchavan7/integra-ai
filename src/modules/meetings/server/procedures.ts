@@ -1,4 +1,5 @@
 import { nanoid } from "nanoid";
+import { headers } from "next/headers";
 import { assertAgentChangeAllowed, meetingUpdateFields } from "@/lib/update-fields";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
@@ -12,13 +13,25 @@ import {
   getTableColumns,
   gte,
   ilike,
+  isNull,
   lte,
   inArray,
   sql,
 } from "drizzle-orm";
 
 import { db } from "@/db";
-import { agents, meetingDecisionItems, meetings, user } from "@/db/schema";
+import {
+  agents,
+  meetingAccessPolicies,
+  meetingDecisionItems,
+  meetingMediaAccessLogs,
+  meetingRiskAlerts,
+  meetingRisks,
+  meetings,
+  riskAlertPreferences,
+  user,
+} from "@/db/schema";
+import { containsPattern } from "@/lib/like-pattern";
 import { streamVideo } from "@/lib/stream-video";
 import { generateAvatarUri } from "@/lib/avatar";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
@@ -40,9 +53,41 @@ import {
   DECISION_ITEM_STATUSES,
   DECISION_ITEM_TYPES,
 } from "./decision-items";
+import {
+  computeUpdatedMediaPolicy,
+  evaluateMediaAccess,
+  MEDIA_ASSET_TYPES,
+  redactMeetingMediaFields,
+  resolveEffectiveMediaPolicy,
+  updateMediaPolicyInputSchema,
+} from "./media-access";
+import {
+  extractRequestContext,
+  issueSignedMediaUrl,
+  recordMediaAccessEvent,
+  toMediaTRPCError,
+} from "./media-access-service";
+import {
+  buildRiskUpdate,
+  DEFAULT_RISK_ALERT_PREFERENCES,
+  RISK_CATEGORIES,
+  RISK_SEVERITIES,
+  RISK_STATUSES,
+  riskAlertPreferencesSchema,
+} from "./risk-detection";
 
 const decisionItemSelection = {
   ...getTableColumns(meetingDecisionItems),
+  owner: {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    image: user.image,
+  },
+};
+
+const meetingRiskSelection = {
+  ...getTableColumns(meetingRisks),
   owner: {
     id: user.id,
     name: user.name,
@@ -113,7 +158,14 @@ export const meetingsRouter = createTRPCRouter({
       return { status: "processing" as const };
     }),
   generateChatToken: protectedProcedure.mutation(async ({ ctx }) => {
-    const token = streamChat.createToken(ctx.auth.user.id);
+    const now = Math.floor(Date.now() / 1000);
+    // Expires after one hour, so a leaked token does not work forever. The
+    // issued-at time is 60 seconds back to allow for small clock differences.
+    const token = streamChat.createToken(
+      ctx.auth.user.id,
+      now + 3600,
+      now - 60
+    );
     await streamChat.upsertUser(
       withRegularStreamRole({
         id: ctx.auth.user.id,
@@ -128,28 +180,108 @@ export const meetingsRouter = createTRPCRouter({
   getTranscript: protectedProcedure
     .input(z.object({ id: z.string() }))
     .query(async ({ input, ctx }) => {
-      const [existingMeeting] = await db
-        .select()
+      const reqContext = extractRequestContext(await headers());
+      const [row] = await db
+        .select({
+          meeting: meetings,
+          policy: meetingAccessPolicies,
+        })
         .from(meetings)
-        .where(
-          and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
-        );
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(eq(meetings.id, input.id));
+
+      const existingMeeting = row?.meeting ?? null;
 
       if (!existingMeeting) {
+        await recordMediaAccessEvent({
+          meetingExists: false,
+          targetMeetingId: input.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "meeting_not_found",
+          ...reqContext,
+        });
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Meeting not found",
         });
       }
 
-      if (!existingMeeting.transcriptUrl) {
-        return [];
+      if (existingMeeting.userId !== ctx.auth.user.id) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "forbidden",
+          policyVersion: row?.policy?.policyVersion ?? 1,
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
       }
+
+      const evaluation = evaluateMediaAccess({
+        actorUserId: ctx.auth.user.id,
+        meeting: existingMeeting,
+        policy: row?.policy ?? null,
+        asset: "transcript",
+      });
+
+      if (!evaluation.allowed) {
+        if (evaluation.reason === "asset_missing") {
+          await recordMediaAccessEvent({
+            meetingExists: true,
+            targetMeetingId: existingMeeting.id,
+            actorUserId: ctx.auth.user.id,
+            assetType: "transcript",
+            action: "transcript_view",
+            outcome: "denied",
+            denialReason: "asset_missing",
+            policyVersion: evaluation.policy?.policyVersion ?? null,
+            ...reqContext,
+          });
+          return [];
+        }
+
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: evaluation.reason,
+          policyVersion: evaluation.policy?.policyVersion ?? null,
+          ...reqContext,
+        });
+        throw toMediaTRPCError(evaluation);
+      }
+
+      await recordMediaAccessEvent({
+        meetingExists: true,
+        targetMeetingId: existingMeeting.id,
+        actorUserId: ctx.auth.user.id,
+        assetType: "transcript",
+        action: "transcript_view",
+        outcome: "allowed",
+        policyVersion: evaluation.policy.policyVersion,
+        ...reqContext,
+      });
 
       let transcript: StreamTranscriptItem[];
       try {
         transcript = parseTranscript(
-          await fetchTranscriptText(existingMeeting.transcriptUrl, {
+          await fetchTranscriptText(evaluation.providerUrl, {
             timeoutMs: 10_000,
           })
         );
@@ -440,6 +572,319 @@ export const meetingsRouter = createTRPCRouter({
       }
       return removedItem;
     }),
+  getRisks: protectedProcedure
+    .input(
+      z.object({
+        meetingId: z.string().min(1),
+        category: z.enum(RISK_CATEGORIES).nullish(),
+        severity: z.enum(RISK_SEVERITIES).nullish(),
+        status: z.enum(RISK_STATUSES).nullish(),
+      })
+    )
+    .query(async ({ ctx, input }) => {
+      const [existingMeeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+
+      return db
+        .select(meetingRiskSelection)
+        .from(meetingRisks)
+        .leftJoin(user, eq(meetingRisks.ownerUserId, user.id))
+        .where(
+          and(
+            eq(meetingRisks.meetingId, input.meetingId),
+            eq(meetingRisks.userId, ctx.auth.user.id),
+            input.category ? eq(meetingRisks.category, input.category) : undefined,
+            input.severity ? eq(meetingRisks.severity, input.severity) : undefined,
+            input.status ? eq(meetingRisks.status, input.status) : undefined
+          )
+        )
+        .orderBy(
+          sql`case ${meetingRisks.status} when 'open' then 0 when 'resolved' then 1 else 2 end`,
+          sql`case ${meetingRisks.severity} when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end`,
+          desc(meetingRisks.createdAt),
+          desc(meetingRisks.id)
+        );
+    }),
+  updateRisk: protectedProcedure
+    .input(
+      z
+        .object({
+          id: z.string().min(1),
+          category: z.enum(RISK_CATEGORIES).optional(),
+          severity: z.enum(RISK_SEVERITIES).optional(),
+          status: z.enum(RISK_STATUSES).optional(),
+          title: z.string().trim().min(1).max(240).optional(),
+          description: z.string().trim().max(1_000).nullable().optional(),
+          ownerName: z.string().trim().max(120).nullable().optional(),
+          assignToMe: z.boolean().optional(),
+          clearOwner: z.boolean().optional(),
+        })
+        .refine((val) => !(val.assignToMe && val.clearOwner), {
+          message: "Cannot pass both assignToMe and clearOwner",
+        })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const [existingRisk] = await db
+        .select()
+        .from(meetingRisks)
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+
+      const fields = buildRiskUpdate(existingRisk, {
+        category: input.category,
+        severity: input.severity,
+        status: input.status,
+        title: input.title,
+        description: input.description,
+        ownerName: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.name
+            : input.ownerName,
+        ownerUserId: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.id
+            : input.ownerName !== undefined
+              ? null
+              : undefined,
+      });
+
+      try {
+        const [updatedRisk] = await db
+          .update(meetingRisks)
+          .set(fields)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
+          )
+          .returning();
+
+        if (!updatedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+        return updatedRisk;
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Another risk with the same category and title already exists in this meeting",
+          });
+        }
+        throw error;
+      }
+    }),
+  resolveRisk: protectedProcedure
+    .input(
+      z.object({
+        id: z.string().min(1),
+        status: z.enum(RISK_STATUSES),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const [existingRisk] = await db
+        .select()
+        .from(meetingRisks)
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+
+      const [updatedRisk] = await db
+        .update(meetingRisks)
+        .set(buildRiskUpdate(existingRisk, { status: input.status }))
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!updatedRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+      return updatedRisk;
+    }),
+  removeRisk: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const [removedRisk] = await db
+        .delete(meetingRisks)
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!removedRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+      return removedRisk;
+    }),
+  getRiskAlertPreferences: protectedProcedure.query(async ({ ctx }) => {
+    const [existing] = await db
+      .select()
+      .from(riskAlertPreferences)
+      .where(eq(riskAlertPreferences.userId, ctx.auth.user.id));
+
+    return (
+      existing ?? {
+        id: null,
+        userId: ctx.auth.user.id,
+        ...DEFAULT_RISK_ALERT_PREFERENCES,
+        createdAt: null,
+        updatedAt: null,
+      }
+    );
+  }),
+  updateRiskAlertPreferences: protectedProcedure
+    .input(riskAlertPreferencesSchema)
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [saved] = await db
+        .insert(riskAlertPreferences)
+        .values({
+          userId: ctx.auth.user.id,
+          enabled: input.enabled,
+          inAppEnabled: input.inAppEnabled,
+          minSeverity: input.minSeverity,
+          minConfidence: input.minConfidence,
+          categories: input.categories,
+          digestOnly: input.digestOnly,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: riskAlertPreferences.userId,
+          set: {
+            enabled: input.enabled,
+            inAppEnabled: input.inAppEnabled,
+            minSeverity: input.minSeverity,
+            minConfidence: input.minConfidence,
+            categories: input.categories,
+            digestOnly: input.digestOnly,
+            updatedAt: now,
+          },
+        })
+        .returning();
+
+      return saved;
+    }),
+  getRiskAlerts: protectedProcedure
+    .input(
+      z
+        .object({
+          meetingId: z.string().min(1).optional(),
+          includeAcknowledged: z.boolean().default(false),
+        })
+        .default({ includeAcknowledged: false })
+    )
+    .query(async ({ ctx, input }) => {
+      return db
+        .select({
+          ...getTableColumns(meetingRiskAlerts),
+          meetingName: meetings.name,
+        })
+        .from(meetingRiskAlerts)
+        .innerJoin(meetings, eq(meetingRiskAlerts.meetingId, meetings.id))
+        .where(
+          and(
+            eq(meetingRiskAlerts.userId, ctx.auth.user.id),
+            eq(meetings.userId, ctx.auth.user.id),
+            input.meetingId
+              ? eq(meetingRiskAlerts.meetingId, input.meetingId)
+              : undefined,
+            input.includeAcknowledged
+              ? undefined
+              : isNull(meetingRiskAlerts.acknowledgedAt)
+          )
+        )
+        .orderBy(desc(meetingRiskAlerts.createdAt), desc(meetingRiskAlerts.id))
+        .limit(50);
+    }),
+  acknowledgeRiskAlert: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [updated] = await db
+        .update(meetingRiskAlerts)
+        .set({ acknowledgedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(meetingRiskAlerts.id, input.id),
+            eq(meetingRiskAlerts.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!updated) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk alert not found",
+        });
+      }
+      return updated;
+    }),
+  acknowledgeAllRiskAlerts: protectedProcedure.mutation(async ({ ctx }) => {
+    const now = new Date();
+    const updated = await db
+      .update(meetingRiskAlerts)
+      .set({ acknowledgedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(meetingRiskAlerts.userId, ctx.auth.user.id),
+          isNull(meetingRiskAlerts.acknowledgedAt)
+        )
+      )
+      .returning({ id: meetingRiskAlerts.id });
+
+    return { count: updated.length };
+  }),
   generateToken: protectedProcedure.mutation(async ({ ctx }) => {
     await streamVideo.upsertUsers([
       withRegularStreamRole({
@@ -451,13 +896,16 @@ export const meetingsRouter = createTRPCRouter({
       }),
     ]);
 
-    const expirationTime = Math.floor(Date.now() / 1000) + 3600; // 1 Hour
-    const issuedAt = Math.floor(Date.now() / 1000) - 60;
+    const now = Math.floor(Date.now() / 1000);
+    const expirationTime = now + 3600; // 1 Hour
+    // Backdate the token by 60 seconds so a small clock difference between this
+    // server and Stream does not make a new token look issued in the future.
+    const issuedAt = now - 60;
 
     const token = streamVideo.generateUserToken({
       user_id: ctx.auth.user.id,
       exp: expirationTime,
-      validity_in_seconds: issuedAt,
+      iat: issuedAt,
     });
 
     return token;
@@ -510,7 +958,7 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
-      return cancelledMeeting;
+      return redactMeetingMediaFields(cancelledMeeting);
     }),
   remove: protectedProcedure
     .input(z.object({ id: z.string() }))
@@ -528,7 +976,7 @@ export const meetingsRouter = createTRPCRouter({
           message: "Meeting not found",
         });
       }
-      return removedMeeting;
+      return redactMeetingMediaFields(removedMeeting);
     }),
   update: protectedProcedure
     .input(meetingsUpdateSchema)
@@ -611,7 +1059,7 @@ export const meetingsRouter = createTRPCRouter({
           message: agentChanged ? "Agent not found" : "Meeting not found",
         });
       }
-      return updatedMeeting;
+      return redactMeetingMediaFields(updatedMeeting);
     }),
   create: protectedProcedure
     .input(meetingsInsertSchema)
@@ -704,7 +1152,7 @@ export const meetingsRouter = createTRPCRouter({
         if (!createdMeeting) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
         }
-        return createdMeeting;
+        return redactMeetingMediaFields(createdMeeting);
       } catch (error) {
         try {
           await call.delete();
@@ -714,6 +1162,199 @@ export const meetingsRouter = createTRPCRouter({
         throw error;
       }
     }),
+  requestMediaAccess: protectedProcedure
+    .input(
+      z.object({
+        meetingId: z.string().min(1),
+        asset: z.enum(MEDIA_ASSET_TYPES),
+        download: z.boolean().optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const reqContext = extractRequestContext(await headers());
+      return issueSignedMediaUrl({
+        meetingId: input.meetingId,
+        actorUserId: ctx.auth.user.id,
+        asset: input.asset,
+        download: input.download,
+        context: reqContext,
+      });
+    }),
+  getMediaPolicy: protectedProcedure
+    .input(z.object({ meetingId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      const [row] = await db
+        .select({
+          id: meetings.id,
+          recordingUrl: meetings.recordingUrl,
+          transcriptUrl: meetings.transcriptUrl,
+          policy: meetingAccessPolicies,
+        })
+        .from(meetings)
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!row) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      return {
+        meetingId: row.id,
+        ...resolveEffectiveMediaPolicy(row.policy),
+        hasRecording: Boolean(row.recordingUrl?.trim()),
+        hasTranscript: Boolean(row.transcriptUrl?.trim()),
+      };
+    }),
+  updateMediaPolicy: protectedProcedure
+    .input(updateMediaPolicyInputSchema)
+    .mutation(async ({ ctx, input }) => {
+      const [row] = await db
+        .select({
+          id: meetings.id,
+          policy: meetingAccessPolicies,
+        })
+        .from(meetings)
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!row) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      const now = new Date();
+      const saved = await db.transaction(async (tx) => {
+        const [existingPolicy] = await tx
+          .select()
+          .from(meetingAccessPolicies)
+          .where(eq(meetingAccessPolicies.meetingId, row.id));
+
+        const next = computeUpdatedMediaPolicy(
+          resolveEffectiveMediaPolicy(existingPolicy),
+          {
+            allowRecording: input.allowRecording,
+            allowTranscript: input.allowTranscript,
+            ttlSeconds: input.ttlSeconds,
+            revoked: input.revoked,
+          },
+          now
+        );
+
+        const updateSet: {
+          updatedAt: Date;
+          allowRecording?: boolean;
+          allowTranscript?: boolean;
+          ttlSeconds?: number;
+          revokedAt?: Date | null | ReturnType<typeof sql>;
+        } = {
+          updatedAt: now,
+        };
+        if (input.allowRecording !== undefined) {
+          updateSet.allowRecording = input.allowRecording;
+        }
+        if (input.allowTranscript !== undefined) {
+          updateSet.allowTranscript = input.allowTranscript;
+        }
+        if (input.ttlSeconds !== undefined) {
+          updateSet.ttlSeconds = next.ttlSeconds;
+        }
+        if (input.revoked === true) {
+          updateSet.revokedAt = sql`COALESCE(${meetingAccessPolicies.revokedAt}, ${now})`;
+        } else if (input.revoked === false) {
+          updateSet.revokedAt = null;
+        }
+
+        const [upserted] = await tx
+          .insert(meetingAccessPolicies)
+          .values({
+            meetingId: row.id,
+            userId: ctx.auth.user.id,
+            allowRecording: next.allowRecording,
+            allowTranscript: next.allowTranscript,
+            ttlSeconds: next.ttlSeconds,
+            policyVersion: 1,
+            revokedAt: next.revokedAt,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: meetingAccessPolicies.meetingId,
+            set: {
+              ...updateSet,
+              policyVersion: sql`${meetingAccessPolicies.policyVersion} + 1`,
+            },
+          })
+          .returning();
+
+        return upserted;
+      });
+
+      return {
+        meetingId: row.id,
+        ...resolveEffectiveMediaPolicy(saved),
+      };
+    }),
+  getMediaAccessLogs: protectedProcedure
+    .input(z.object({ meetingId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      const [meeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!meeting) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      return db
+        .select({
+          id: meetingMediaAccessLogs.id,
+          assetType: meetingMediaAccessLogs.assetType,
+          action: meetingMediaAccessLogs.action,
+          outcome: meetingMediaAccessLogs.outcome,
+          denialReason: meetingMediaAccessLogs.denialReason,
+          policyVersion: meetingMediaAccessLogs.policyVersion,
+          tokenId: meetingMediaAccessLogs.tokenId,
+          actorUserId: meetingMediaAccessLogs.actorUserId,
+          createdAt: meetingMediaAccessLogs.createdAt,
+        })
+        .from(meetingMediaAccessLogs)
+        .where(eq(meetingMediaAccessLogs.targetMeetingId, meeting.id))
+        .orderBy(
+          desc(meetingMediaAccessLogs.createdAt),
+          desc(meetingMediaAccessLogs.id)
+        )
+        .limit(50);
+    }),
   getOne: protectedProcedure
     .input(z.object({ id: z.string() }))
     .query(async ({ input, ctx }) => {
@@ -721,12 +1362,17 @@ export const meetingsRouter = createTRPCRouter({
         .select({
           ...getTableColumns(meetings),
           agent: agents,
+          mediaPolicy: meetingAccessPolicies,
           duration: sql<number>`EXTRACT(EPOCH FROM (ended_at - started_at))`.as(
             "duration"
           ),
         })
         .from(meetings)
         .leftJoin(agents, eq(meetings.agentId, agents.id))
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
         .where(
           and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
         );
@@ -738,7 +1384,11 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
-      return existingMeeting;
+      const { mediaPolicy, ...meetingRow } = existingMeeting;
+      return {
+        ...redactMeetingMediaFields(meetingRow),
+        mediaPolicy: resolveEffectiveMediaPolicy(mediaPolicy),
+      };
     }),
 
   getMany: protectedProcedure
@@ -748,7 +1398,7 @@ export const meetingsRouter = createTRPCRouter({
 
       const conditions = and(
         eq(meetings.userId, ctx.auth.user.id),
-        search ? ilike(meetings.name, `%${search}%`) : undefined,
+        search ? ilike(meetings.name, containsPattern(search)) : undefined,
         status ? eq(meetings.status, status) : undefined,
         agentId ? eq(meetings.agentId, agentId) : undefined,
         from ? gte(meetings.createdAt, new Date(from)) : undefined,
@@ -785,7 +1435,7 @@ export const meetingsRouter = createTRPCRouter({
 
       const totalPages = Math.ceil(total.count / pageSize);
       return {
-        items: data,
+        items: data.map((row) => redactMeetingMediaFields(row)),
         total: total.count,
         totalPages,
       };

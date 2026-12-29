@@ -13,15 +13,27 @@ import {
 } from "@stream-io/node-sdk";
 
 import { db } from "@/db";
-import { agents, meetings, user, webhookEvents } from "@/db/schema";
+import {
+  agents,
+  meetingAccessPolicies,
+  meetings,
+  user,
+  webhookEvents,
+} from "@/db/schema";
 import { reserveAskAiReply } from "@/modules/meetings/server/ask-ai-rate-limit";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
+import { openaiModels } from "@/lib/openai-models";
 import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
+import { getAskAiHistory } from "@/lib/ask-ai-history";
 import { streamChat } from "@/lib/stream-chat";
 import { shouldEndCallAfterParticipantLeft } from "@/modules/call/server/participant-left";
 import { fetchTranscriptText, parseTranscript } from "@/modules/meetings/server/fetch-transcript";
+import {
+  resolveEffectiveMediaPolicy,
+  validateProviderAssetUrl,
+} from "@/modules/meetings/server/media-access";
 import { buildMeetingAgentInstructions } from "@/modules/meetings/utils/build-meeting-agent-instructions";
 import { verifyWebhookApiKey } from "@/lib/webhook-auth";
 
@@ -63,7 +75,7 @@ async function loadTranscriptContext(transcriptUrl: string | null) {
       const remaining = MAX_TRANSCRIPT_CONTEXT_CHARS - context.length;
       if (remaining <= 0) break;
       if (line.length > remaining) {
-        context += `${line.slice(0, Math.max(0, remaining - 1))}Ã¢â‚¬Â¦`;
+        context += `${line.slice(0, Math.max(0, remaining - 1))}…`;
         break;
       }
       context += line;
@@ -269,13 +281,15 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    const transcriptUrl = event.call_transcription?.url?.trim();
-    if (!transcriptUrl) {
+    const rawTranscriptUrl = event.call_transcription?.url?.trim();
+    const validatedTranscript = validateProviderAssetUrl(rawTranscriptUrl);
+    if (!validatedTranscript.ok) {
       return NextResponse.json(
-        { error: "Missing transcript URL" },
+        { error: "Invalid or missing transcript URL" },
         { status: 400 }
       );
     }
+    const transcriptUrl = validatedTranscript.url;
 
     const [updatedMeeting] = await db
       .update(meetings)
@@ -307,13 +321,15 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
     }
 
-    const recordingUrl = event.call_recording?.url?.trim();
-    if (!recordingUrl) {
+    const rawRecordingUrl = event.call_recording?.url?.trim();
+    const validatedRecording = validateProviderAssetUrl(rawRecordingUrl);
+    if (!validatedRecording.ok) {
       return NextResponse.json(
-        { error: "Missing recording URL" },
+        { error: "Invalid or missing recording URL" },
         { status: 400 }
       );
     }
+    const recordingUrl = validatedRecording.url;
 
     const [updatedMeeting] = await db
       .update(meetings)
@@ -333,7 +349,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     const channelId = event.channel_id;
     const text = event.message?.text;
 
-    if (!userId || !channelId || !text) {
+    if (!userId || !channelId || !event.message || !text) {
       return NextResponse.json(
         { error: "Missing required field" },
         { status: 400 }
@@ -402,9 +418,15 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         return NextResponse.json({ status: "ok" });
       }
 
-      const transcriptContext = await loadTranscriptContext(
-        existingMeeting.transcriptUrl
-      );
+      const [policyRow] = await db
+        .select()
+        .from(meetingAccessPolicies)
+        .where(eq(meetingAccessPolicies.meetingId, existingMeeting.id));
+      const effectivePolicy = resolveEffectiveMediaPolicy(policyRow);
+      const transcriptContext =
+        effectivePolicy.revokedAt === null && effectivePolicy.allowTranscript
+          ? await loadTranscriptContext(existingMeeting.transcriptUrl)
+          : null;
       const askAiInstructions = `
       You are an AI assistant helping the user revisit a recently completed meeting.
 
@@ -424,13 +446,14 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
       )}`;
 
       await channel.watch();
-      const previousMessages = channel.state.messages
-        .slice(-5)
-        .filter((msg) => msg.text && msg.text.trim() !== "")
-        .map<ChatCompletionMessageParam>((message) => ({
-          role: message.user?.id === existingAgent.id ? "assistant" : "user",
-          content: message.text || "",
-        }));
+
+      const previousMessages = getAskAiHistory(
+        channel.state.messages,
+        event.message.id
+      ).map<ChatCompletionMessageParam>((message) => ({
+        role: message.user?.id === existingAgent.id ? "assistant" : "user",
+        content: message.text || "",
+      }));
 
       const GPTResponse = await openaiClient.chat.completions.create({
         messages: [
@@ -446,7 +469,7 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
           ...previousMessages,
           { role: "user", content: text },
         ],
-        model: "gpt-4o",
+        model: openaiModels.chat,
       });
 
       const GPTResponseText = GPTResponse.choices[0].message.content;

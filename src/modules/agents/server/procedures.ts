@@ -15,6 +15,7 @@ import {
 
 import { db } from "@/db";
 import { agents, meetings } from "@/db/schema";
+import { containsPattern } from "@/lib/like-pattern";
 import { streamVideo } from "@/lib/stream-video";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 import {
@@ -161,7 +162,7 @@ export const agentsRouter = createTRPCRouter({
       const meetingConditions = and(
         eq(meetings.agentId, input.id),
         eq(meetings.userId, ctx.auth.user.id),
-        search ? ilike(meetings.name, `%${search}%`) : undefined,
+        search ? ilike(meetings.name, containsPattern(search)) : undefined,
         status ? eq(meetings.status, status) : undefined
       );
 
@@ -216,7 +217,7 @@ export const agentsRouter = createTRPCRouter({
         .where(
           and(
             eq(agents.userId, ctx.auth.user.id),
-            search ? ilike(agents.name, `%${search}%`) : undefined
+            search ? ilike(agents.name, containsPattern(search)) : undefined
           )
         )
         .orderBy(desc(agents.createdAt), desc(agents.id))
@@ -229,7 +230,7 @@ export const agentsRouter = createTRPCRouter({
         .where(
           and(
             eq(agents.userId, ctx.auth.user.id),
-            search ? ilike(agents.name, `%${search}%`) : undefined
+            search ? ilike(agents.name, containsPattern(search)) : undefined
           )
         );
 
