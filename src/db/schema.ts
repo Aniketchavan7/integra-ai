@@ -131,6 +131,7 @@ export const askAiRateLimits = pgTable(
     userId: text("user_id").notNull(),
     windowStart: timestamp("window_start", { withTimezone: true }).notNull().defaultNow(),
     requests: integer("requests").notNull().default(1),
+    allowedEventIds: text("allowed_event_ids").array().notNull().default(sql`ARRAY[]::text[]`),
     noticeEventId: text("notice_event_id"),
   },
   (table) => [primaryKey({ columns: [table.meetingId, table.userId] })]
