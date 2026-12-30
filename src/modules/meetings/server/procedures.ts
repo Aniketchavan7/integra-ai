@@ -42,10 +42,13 @@ import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 import { MeetingStatus, StreamTranscriptItem } from "../types";
 import {
+  bulkCancelMeetingsSchema,
+  bulkDeleteMeetingsSchema,
   meetingsGetManySchema,
   meetingsInsertSchema,
   meetingsUpdateSchema,
 } from "../schemas";
+import { bulkCancelMeetings, bulkDeleteMeetings } from "./bulk-actions";
 import { streamChat } from "@/lib/stream-chat";
 import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-transcript";
 import { withRegularStreamRole } from "./stream-user";
@@ -1164,6 +1167,88 @@ export const meetingsRouter = createTRPCRouter({
       });
 
       return redactMeetingMediaFields(meeting);
+    }),
+  bulkCancel: protectedProcedure
+    .input(bulkCancelMeetingsSchema)
+    .mutation(async ({ ctx, input }) => {
+      return bulkCancelMeetings(
+        {
+          getMeetingsByIds: async (ids, userId) =>
+            db
+              .select({
+                id: meetings.id,
+                userId: meetings.userId,
+                name: meetings.name,
+                agentId: meetings.agentId,
+                status: meetings.status,
+              })
+              .from(meetings)
+              .where(
+                and(eq(meetings.userId, userId), inArray(meetings.id, [...ids]))
+              ),
+          cancelUpcomingMeeting: async (meetingId, userId) => {
+            const [cancelledMeeting] = await db
+              .update(meetings)
+              .set({ status: "cancelled" })
+              .where(
+                and(
+                  eq(meetings.id, meetingId),
+                  eq(meetings.userId, userId),
+                  eq(meetings.status, "upcoming")
+                )
+              )
+              .returning({
+                id: meetings.id,
+                userId: meetings.userId,
+                name: meetings.name,
+                agentId: meetings.agentId,
+                status: meetings.status,
+              });
+            return cancelledMeeting ?? null;
+          },
+          emitCancelledWebhook: async (meeting) => {
+            await emitMeetingWebhookEvent({
+              eventType: "meeting.cancelled",
+              meeting,
+              idempotencyKey: buildMeetingWebhookIdempotencyKey({
+                eventType: "meeting.cancelled",
+                meeting,
+              }),
+            });
+          },
+        },
+        {
+          userId: ctx.auth.user.id,
+          ids: input.ids,
+        }
+      );
+    }),
+  bulkDelete: protectedProcedure
+    .input(bulkDeleteMeetingsSchema)
+    .mutation(async ({ ctx, input }) => {
+      const deletionDeps = createDrizzleManualDeletionDeps();
+      return bulkDeleteMeetings(
+        {
+          requestDeletion: (deletionInput) =>
+            requestManualMeetingDeletion(deletionDeps, deletionInput),
+          emitDeletedWebhook: async (meeting) => {
+            await emitMeetingWebhookEvent({
+              eventType: "meeting.deleted",
+              meeting,
+              idempotencyKey: buildMeetingWebhookIdempotencyKey({
+                eventType: "meeting.deleted",
+                meeting,
+              }),
+            });
+          },
+        },
+        {
+          userId: ctx.auth.user.id,
+          ids: input.ids,
+          confirmPermanentDelete: input.confirmPermanentDelete,
+          reason: input.reason,
+        }
+      );
     }),
   update: protectedProcedure
     .input(meetingsUpdateSchema)
