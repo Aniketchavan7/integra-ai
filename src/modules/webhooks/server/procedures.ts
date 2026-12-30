@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { db } from "@/db";
@@ -14,12 +14,104 @@ import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 import {
   webhookDeliveryStatusSchema,
+  webhookEventTypeSchema,
   webhookSubscriptionCreateSchema,
   webhookSubscriptionUpdateSchema,
 } from "../schemas";
 import { encryptWebhookSecret, generateWebhookSecret } from "./crypto";
 import { DEFAULT_DELIVERY_LEASE_MS } from "./delivery";
 import { SSRFError, validateWebhookEndpointUrl } from "./ssrf";
+
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+const isoDateFilterSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => !Number.isNaN(Date.parse(value)), {
+    message: "Invalid date filter",
+  });
+
+const deliveryFilterInputSchema = z.object({
+  subscriptionId: z.string().min(1).optional(),
+  status: webhookDeliveryStatusSchema.optional(),
+  eventType: webhookEventTypeSchema.optional(),
+  fromDate: isoDateFilterSchema.optional(),
+  toDate: isoDateFilterSchema.optional(),
+});
+
+function parseDateRangeFilter(fromDate?: string, toDate?: string): {
+  from?: Date;
+  to?: Date;
+} {
+  let from: Date | undefined;
+  let to: Date | undefined;
+
+  if (fromDate) {
+    from = DATE_ONLY_REGEX.test(fromDate)
+      ? new Date(`${fromDate}T00:00:00.000Z`)
+      : new Date(fromDate);
+    if (Number.isNaN(from.getTime())) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: "Invalid start date filter",
+      });
+    }
+  }
+
+  if (toDate) {
+    to = DATE_ONLY_REGEX.test(toDate)
+      ? new Date(`${toDate}T23:59:59.999Z`)
+      : new Date(toDate);
+    if (Number.isNaN(to.getTime())) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: "Invalid end date filter",
+      });
+    }
+  }
+
+  if (from && to && from.getTime() > to.getTime()) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Start date must be before or equal to end date",
+    });
+  }
+
+  return { from, to };
+}
+
+function encodeDeliveryCursor(createdAt: Date, id: string): string {
+  return Buffer.from(
+    JSON.stringify({ createdAt: createdAt.toISOString(), id }),
+    "utf8"
+  ).toString("base64url");
+}
+
+function decodeDeliveryCursor(cursor: string): { createdAt: Date; id: string } {
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(cursor, "base64url").toString("utf8")
+    ) as { createdAt?: unknown; id?: unknown };
+    if (
+      typeof parsed.createdAt !== "string" ||
+      typeof parsed.id !== "string" ||
+      parsed.id.length === 0
+    ) {
+      throw new Error("Invalid cursor shape");
+    }
+    const createdAt = new Date(parsed.createdAt);
+    if (Number.isNaN(createdAt.getTime())) {
+      throw new Error("Invalid cursor timestamp");
+    }
+    return { createdAt, id: parsed.id };
+  } catch {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Invalid pagination cursor",
+    });
+  }
+}
 
 export const webhooksRouter = createTRPCRouter({
   listSubscriptions: protectedProcedure.query(async ({ ctx }) => {
@@ -462,16 +554,19 @@ export const webhooksRouter = createTRPCRouter({
 
   listDeliveries: protectedProcedure
     .input(
-      z
-        .object({
-          subscriptionId: z.string().min(1).optional(),
-          status: webhookDeliveryStatusSchema.optional(),
+      deliveryFilterInputSchema
+        .extend({
+          cursor: z.string().min(1).optional(),
           limit: z.number().int().min(1).max(100).default(50),
         })
         .default({ limit: 50 })
     )
     .query(async ({ ctx, input }) => {
       const userId = ctx.auth.user.id;
+      const { from, to } = parseDateRangeFilter(input.fromDate, input.toDate);
+      const decodedCursor = input.cursor
+        ? decodeDeliveryCursor(input.cursor)
+        : null;
 
       const rows = await db
         .select({
@@ -515,16 +610,325 @@ export const webhooksRouter = createTRPCRouter({
               : undefined,
             input.status
               ? eq(webhookDeliveries.status, input.status)
+              : undefined,
+            input.eventType
+              ? eq(outboundWebhookEvents.eventType, input.eventType)
+              : undefined,
+            from ? gte(webhookDeliveries.createdAt, from) : undefined,
+            to ? lte(webhookDeliveries.createdAt, to) : undefined,
+            decodedCursor
+              ? or(
+                  lt(webhookDeliveries.createdAt, decodedCursor.createdAt),
+                  and(
+                    eq(webhookDeliveries.createdAt, decodedCursor.createdAt),
+                    lt(webhookDeliveries.id, decodedCursor.id)
+                  )
+                )
               : undefined
           )
         )
-        .orderBy(desc(webhookDeliveries.createdAt))
+        .orderBy(desc(webhookDeliveries.createdAt), desc(webhookDeliveries.id))
+        .limit(input.limit + 1);
+
+      const hasMore = rows.length > input.limit;
+      const pageRows = hasMore ? rows.slice(0, input.limit) : rows;
+      const lastRow = pageRows[pageRows.length - 1];
+
+      return {
+        items: pageRows.map(({ subscriptionDeletedAt, ...row }) => ({
+          ...row,
+          subscriptionDeleted: subscriptionDeletedAt !== null,
+        })),
+        nextCursor:
+          hasMore && lastRow
+            ? encodeDeliveryCursor(lastRow.createdAt, lastRow.id)
+            : null,
+      };
+    }),
+
+  exportDeliveries: protectedProcedure
+    .input(
+      deliveryFilterInputSchema
+        .extend({
+          limit: z.number().int().min(1).max(500).default(500),
+        })
+        .default({ limit: 500 })
+    )
+    .query(async ({ ctx, input }) => {
+      const userId = ctx.auth.user.id;
+      const { from, to } = parseDateRangeFilter(input.fromDate, input.toDate);
+
+      const rows = await db
+        .select({
+          id: webhookDeliveries.id,
+          subscriptionId: webhookDeliveries.subscriptionId,
+          subscriptionName: webhookSubscriptions.name,
+          subscriptionUrl: webhookSubscriptions.url,
+          subscriptionActive: webhookSubscriptions.active,
+          subscriptionDeletedAt: webhookSubscriptions.deletedAt,
+          eventId: webhookDeliveries.eventId,
+          eventType: outboundWebhookEvents.eventType,
+          resourceType: outboundWebhookEvents.resourceType,
+          resourceId: outboundWebhookEvents.resourceId,
+          idempotencyKey: webhookDeliveries.idempotencyKey,
+          status: webhookDeliveries.status,
+          attemptCount: webhookDeliveries.attemptCount,
+          maxAttempts: webhookDeliveries.maxAttempts,
+          nextRetryAt: webhookDeliveries.nextRetryAt,
+          lastAttemptAt: webhookDeliveries.lastAttemptAt,
+          deliveredAt: webhookDeliveries.deliveredAt,
+          responseStatus: webhookDeliveries.responseStatus,
+          errorMessage: webhookDeliveries.errorMessage,
+          requestDurationMs: webhookDeliveries.requestDurationMs,
+          createdAt: webhookDeliveries.createdAt,
+        })
+        .from(webhookDeliveries)
+        .innerJoin(
+          outboundWebhookEvents,
+          eq(outboundWebhookEvents.id, webhookDeliveries.eventId)
+        )
+        .innerJoin(
+          webhookSubscriptions,
+          eq(webhookSubscriptions.id, webhookDeliveries.subscriptionId)
+        )
+        .where(
+          and(
+            eq(webhookDeliveries.userId, userId),
+            input.subscriptionId
+              ? eq(webhookDeliveries.subscriptionId, input.subscriptionId)
+              : undefined,
+            input.status
+              ? eq(webhookDeliveries.status, input.status)
+              : undefined,
+            input.eventType
+              ? eq(outboundWebhookEvents.eventType, input.eventType)
+              : undefined,
+            from ? gte(webhookDeliveries.createdAt, from) : undefined,
+            to ? lte(webhookDeliveries.createdAt, to) : undefined
+          )
+        )
+        .orderBy(desc(webhookDeliveries.createdAt), desc(webhookDeliveries.id))
         .limit(input.limit);
 
+      // Export strictly delivery metadata — never secrets, signatures, or raw bodies.
       return rows.map(({ subscriptionDeletedAt, ...row }) => ({
         ...row,
         subscriptionDeleted: subscriptionDeletedAt !== null,
       }));
+    }),
+
+  bulkRetryDeliveries: protectedProcedure
+    .input(
+      z.object({
+        ids: z.array(z.string().min(1)).min(1).max(50),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const userId = ctx.auth.user.id;
+      const uniqueIds = [...new Set(input.ids)];
+      const now = new Date();
+
+      const deliveries = await db
+        .select()
+        .from(webhookDeliveries)
+        .where(
+          and(
+            eq(webhookDeliveries.userId, userId),
+            inArray(webhookDeliveries.id, uniqueIds)
+          )
+        );
+
+      const deliveryById = new Map(deliveries.map((row) => [row.id, row]));
+      const subscriptionIds = [
+        ...new Set(deliveries.map((row) => row.subscriptionId)),
+      ];
+
+      const subscriptionById = new Map<
+        string,
+        typeof webhookSubscriptions.$inferSelect
+      >();
+      const activeSecretBySubscription = new Map<string, string>();
+      const urlValidationCache = new Map<
+        string,
+        { valid: boolean; reason?: string }
+      >();
+
+      if (subscriptionIds.length > 0) {
+        const [subscriptions, activeSecrets] = await Promise.all([
+          db
+            .select()
+            .from(webhookSubscriptions)
+            .where(
+              and(
+                eq(webhookSubscriptions.userId, userId),
+                inArray(webhookSubscriptions.id, subscriptionIds),
+                isNull(webhookSubscriptions.deletedAt)
+              )
+            ),
+          db
+            .select({
+              id: webhookSubscriptionSecrets.id,
+              subscriptionId: webhookSubscriptionSecrets.subscriptionId,
+            })
+            .from(webhookSubscriptionSecrets)
+            .where(
+              and(
+                inArray(
+                  webhookSubscriptionSecrets.subscriptionId,
+                  subscriptionIds
+                ),
+                eq(webhookSubscriptionSecrets.isActive, true),
+                isNull(webhookSubscriptionSecrets.revokedAt)
+              )
+            )
+            .orderBy(desc(webhookSubscriptionSecrets.createdAt)),
+        ]);
+
+        for (const sub of subscriptions) {
+          subscriptionById.set(sub.id, sub);
+        }
+        for (const secret of activeSecrets) {
+          if (!activeSecretBySubscription.has(secret.subscriptionId)) {
+            activeSecretBySubscription.set(secret.subscriptionId, secret.id);
+          }
+        }
+      }
+
+      const retriedIds: string[] = [];
+      const skipped: Array<{ id: string; reason: string }> = [];
+
+      for (const id of uniqueIds) {
+        const delivery = deliveryById.get(id);
+        if (!delivery) {
+          skipped.push({ id, reason: "Delivery not found" });
+          continue;
+        }
+
+        if (delivery.status !== "failed") {
+          skipped.push({
+            id,
+            reason: `Only failed deliveries can be bulk retried (status: ${delivery.status})`,
+          });
+          continue;
+        }
+
+        const subscription = subscriptionById.get(delivery.subscriptionId);
+        if (!subscription) {
+          skipped.push({
+            id,
+            reason: "Webhook subscription has been deleted",
+          });
+          continue;
+        }
+
+        if (!subscription.active) {
+          skipped.push({
+            id,
+            reason: "Webhook subscription is paused",
+          });
+          continue;
+        }
+
+        let urlCheck = urlValidationCache.get(subscription.url);
+        if (!urlCheck) {
+          try {
+            await validateWebhookEndpointUrl(subscription.url);
+            urlCheck = { valid: true };
+          } catch (error) {
+            if (error instanceof SSRFError) {
+              urlCheck = { valid: false, reason: error.message };
+            } else {
+              throw error;
+            }
+          }
+          urlValidationCache.set(subscription.url, urlCheck);
+        }
+        if (!urlCheck.valid) {
+          skipped.push({
+            id,
+            reason: urlCheck.reason ?? "Webhook endpoint failed URL validation",
+          });
+          continue;
+        }
+
+        const activeSecretId = activeSecretBySubscription.get(subscription.id);
+        if (!activeSecretId) {
+          skipped.push({
+            id,
+            reason: "Subscription does not have an active signing secret",
+          });
+          continue;
+        }
+
+        const [updated] = await db
+          .update(webhookDeliveries)
+          .set({
+            status: "pending",
+            secretId: activeSecretId,
+            nextRetryAt: null,
+            lockedAt: null,
+            errorMessage: null,
+            maxAttempts: Math.max(
+              delivery.maxAttempts,
+              delivery.attemptCount + 3
+            ),
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(webhookDeliveries.id, delivery.id),
+              eq(webhookDeliveries.userId, userId),
+              eq(webhookDeliveries.status, "failed")
+            )
+          )
+          .returning({ id: webhookDeliveries.id });
+
+        if (!updated) {
+          skipped.push({
+            id,
+            reason: "Delivery status changed; refresh and try again",
+          });
+          continue;
+        }
+
+        try {
+          await inngest.send({
+            id: `webhook-deliver-bulk-retry:${updated.id}:${now.getTime()}`,
+            name: "webhooks/deliver",
+            data: { deliveryId: updated.id },
+          });
+          retriedIds.push(updated.id);
+        } catch (error) {
+          await db
+            .update(webhookDeliveries)
+            .set({
+              status: "failed",
+              errorMessage: "Unable to enqueue delivery retry",
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(webhookDeliveries.id, updated.id),
+                eq(webhookDeliveries.userId, userId)
+              )
+            );
+          console.error("Failed to enqueue bulk webhook retry", {
+            deliveryId: updated.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          skipped.push({
+            id: updated.id,
+            reason: "Unable to enqueue delivery retry",
+          });
+        }
+      }
+
+      return {
+        retriedIds,
+        skipped,
+        retriedCount: retriedIds.length,
+        skippedCount: skipped.length,
+      };
     }),
 
   retryDelivery: protectedProcedure
