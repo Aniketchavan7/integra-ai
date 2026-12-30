@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { neon } from "@neondatabase/serverless";
-import { drizzle } from "drizzle-orm/neon-http";
+import { Pool } from "@neondatabase/serverless";
+import { drizzle } from "drizzle-orm/neon-serverless";
 import { ASK_AI_HOURLY_LIMIT, reserveAskAiReply } from "../ask-ai-rate-limit";
 
 // Exercise the real Drizzle statement without connecting to a live Neon database.
 function database(query: (sql: string, params: unknown[]) => Promise<unknown>) {
-  const client = neon("postgresql://test:test@example.invalid/test");
-  return drizzle(Object.assign(client, { query }));
+  const pool = new Pool({ connectionString: "postgresql://test:test@example.invalid/test" });
+  // The pooled driver sends a query config and a separate parameter array.
+  Object.assign(pool, {
+    query: (config: { text: string }, params: unknown[]) => query(config.text, params),
+  });
+  return drizzle(pool);
 }
 
 test("allow through the limit, notify on the next request, then skip until reset", async () => {
