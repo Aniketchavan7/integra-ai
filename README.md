@@ -309,6 +309,7 @@ For `dev:webhook` to work, configure your own ngrok static domain in the `dev:we
 - [Home dashboard analytics](docs/dashboard-analytics.md) covers meeting metrics, PostgreSQL aggregations, and Recharts visualizations.
 - **Stream Integration Guide:** [Stream Video and Chat SDK Integration](docs/stream-integration.md) — credentials, tokens, providers, webhooks, and local setup.
 - **Inngest Workflows:** [Inngest Background Event Processing and Summarizer Workflow](docs/inngest-workflows.md) — client setup, `meetings/processing` workflow steps, failure handling, manual retries, and local event simulation.
+- **Risk and Blocker Detection:** [Meeting Risk & Blocker Detection and Alert Preferences](docs/risk-and-blocker-detection.md) — categories, conservative severity caps, transcript evidence verification, deduplication keys, alert preferences, and failure isolation.
 - **App Router and Hydration:** [Next.js App Router Routes and RSC Hydration](docs/app-router-and-hydration.md) — route map, layout hierarchy, and server/client query hydration patterns.
 - **Transcript and Playback:** [Transcript and Recording Playback](docs/transcript-and-playback.md) — transcript retrieval, timestamp formatting, speaker filtering, and playback synchronization.
 - **Architecture Guide:** [Project Architecture and Module Layout](docs/architecture.md).
