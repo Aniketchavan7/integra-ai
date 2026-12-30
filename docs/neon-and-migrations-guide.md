@@ -59,12 +59,13 @@ SQL migration files live in `drizzle/`. As of this writing, the directory contai
 | `0008_pii_redaction_preferences.sql` | PII redaction preferences |
 | `0009_ask_ai_rate_limits.sql` | Per-user/meeting Ask AI rate limits |
 | `0010_auth_rate_limit.sql` | Authentication rate-limit table |
+| `0011_email_notification_preferences.sql` | Email notification preferences |
 
 > **Note:** Three historical migrations share the `0002_*` prefix. Do not rename or delete them, and do not introduce new prefix collisions.
 
 ### Choosing the next migration prefix
 
-The next available migration prefix is currently **`0011+`** (for example, `0011_short_snake_case_description.sql`).
+The next available migration prefix is currently **`0012+`** (for example, `0012_short_snake_case_description.sql`).
 
 When adding a new SQL migration:
 
