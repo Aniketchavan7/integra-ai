@@ -11,6 +11,7 @@ Integra.AI is an AI-powered video meeting platform. It combines real-time video 
 - [Finding an issue](#finding-an-issue)
 - [Set up the project](#set-up-the-project)
 - [Database Architecture & Drizzle ORM](#database-architecture--drizzle-orm)
+- [Neon Serverless Transactions and Drizzle Migrations](docs/neon-and-migrations-guide.md)
 - [Project Architecture and Module Layout](#project-architecture-and-module-layout)
 - [URL Filtering and Pagination](docs/filtering-and-pagination.md)
 - [Stream Webhook & Local Tunneling Setup](#stream-webhook--local-tunneling-setup)
@@ -173,6 +174,8 @@ Integra.AI stores application and authentication data in PostgreSQL through
 Drizzle ORM and Neon. The canonical Drizzle table definitions are in
 [`src/db/schema.ts`](src/db/schema.ts); the application client is initialized
 in [`src/db/index.ts`](src/db/index.ts).
+
+For Neon serverless interactive transactions, migration prefix ordering, and local troubleshooting, see [Neon Serverless Transactions and Drizzle Migrations](docs/neon-and-migrations-guide.md).
 
 The current schema defines 16 tables: `user`, `session`, `account`,
 `verification`, `agents`, `meetings`, `meeting_decision_items`,
