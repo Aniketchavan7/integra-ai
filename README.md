@@ -201,10 +201,18 @@ The application normally runs at:
 
 For local Stream webhook testing, ngrok is required because Stream must send requests to a publicly reachable HTTPS URL. It cannot directly reach your local `localhost` address.
 
-With the application running on port `3000`, start a tunnel in another terminal:
+To use a static domain assigned to your ngrok account, set the hostname in `.env.local`:
+
+```dotenv
+NGROK_DOMAIN=your-domain.ngrok-free.app
+```
+
+Leave it blank to let ngrok choose the forwarding URL. A shell variable takes precedence over `.env.local`, which takes precedence over `.env`.
+
+With the application running on port `3000`, start the tunnel in another terminal:
 
 ```bash
-ngrok http 3000
+npm run dev:webhook
 ```
 
 Copy ngrok's HTTPS forwarding URL and configure the Stream Dashboard endpoint as:
@@ -214,16 +222,6 @@ https://<ngrok-domain>/api/webhook
 ```
 
 The tunnel URL may change when restarted, so update the dashboard endpoint when necessary.
-
-Alternatively, use the repository's configured webhook script:
-
-```bash
-npm run dev:webhook
-```
-
-This script starts ngrok on port `3000` using the static domain configured in `package.json`. Configure your own ngrok static domain in that script before using it.
-
-The webhook script only starts the ngrok tunnel. It does not start the Next.js application.
 
 See [Stream Webhook & Local Tunneling Setup](CONTRIBUTING.md#stream-webhook--local-tunneling-setup) for prerequisites, supported events, security details, and troubleshooting.
 
@@ -289,12 +287,10 @@ npm run dev
 | `npm run lint` | Runs the configured lint command. |
 | `npm run db:push` | Applies the Drizzle schema to the database. |
 | `npm run db:studio` | Opens Drizzle Studio. |
-| `npm run dev:webhook` | Starts the configured ngrok tunnel. |
+| `npm run dev:webhook` | Starts ngrok on port 3000 using `NGROK_DOMAIN` if set. |
 | `npm test` | Runs all maintained TypeScript test files under `src/**/__tests__`. |
 | `npm run test:call-duration` | Runs the call-duration tests. |
 | `npm run test:decision-items` | Runs the meeting decision-items tests. |
-
-For `dev:webhook` to work, configure your own ngrok static domain in the `dev:webhook` script in `package.json`.
 
 ## 🧠 How It Works
 
@@ -309,6 +305,7 @@ For `dev:webhook` to work, configure your own ngrok static domain in the `dev:we
 - [Home dashboard analytics](docs/dashboard-analytics.md) covers meeting metrics, PostgreSQL aggregations, and Recharts visualizations.
 - **Stream Integration Guide:** [Stream Video and Chat SDK Integration](docs/stream-integration.md) — credentials, tokens, providers, webhooks, and local setup.
 - **Inngest Workflows:** [Inngest Background Event Processing and Summarizer Workflow](docs/inngest-workflows.md) — client setup, `meetings/processing` workflow steps, failure handling, manual retries, and local event simulation.
+- **Risk and Blocker Detection:** [Meeting Risk & Blocker Detection and Alert Preferences](docs/risk-and-blocker-detection.md) — categories, conservative severity caps, transcript evidence verification, deduplication keys, alert preferences, and failure isolation.
 - **Media Access Policies:** [Signed Recording & Transcript Access Policies](docs/media-access-policies.md) — per-meeting policies, HMAC signing & rotation, `hasRecording`/`hasTranscript` redaction, proxy route headers, and troubleshooting.
 - **App Router and Hydration:** [Next.js App Router Routes and RSC Hydration](docs/app-router-and-hydration.md) — route map, layout hierarchy, and server/client query hydration patterns.
 - **Transcript and Playback:** [Transcript and Recording Playback](docs/transcript-and-playback.md) — transcript retrieval, timestamp formatting, speaker filtering, and playback synchronization.
