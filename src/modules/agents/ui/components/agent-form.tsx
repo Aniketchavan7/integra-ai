@@ -22,6 +22,7 @@ import {
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -31,9 +32,11 @@ import {
 import { AGENT_TEMPLATES } from "../../constants/templates";
 import { AgentGetOne } from "../../types";
 import {
+  AGENT_INSTRUCTIONS_MAX_LENGTH,
+  AGENT_NAME_MAX_LENGTH,
+  AGENT_VOICES,
   agentVoiceSchema,
   agentsInsertSchema,
-  AGENT_VOICES,
 } from "../../schemas";
 
 const VOICE_LABELS: Record<(typeof AGENT_VOICES)[number], string> = {
@@ -197,6 +200,9 @@ export const AgentForm = ({
                   placeholder="Enter agent name (e.g., Study Buddy)"
                 />
               </FormControl>
+              <FormDescription>
+                Up to {AGENT_NAME_MAX_LENGTH.toLocaleString("en-US")} characters.
+              </FormDescription>
               <FormMessage />
             </FormItem>
           )}
@@ -215,6 +221,9 @@ export const AgentForm = ({
                   className="min-h-48 resize-y"
                 />
               </FormControl>
+              <FormDescription>
+                Up to {AGENT_INSTRUCTIONS_MAX_LENGTH.toLocaleString("en-US")} characters.
+              </FormDescription>
               <FormMessage />
             </FormItem>
           )}
