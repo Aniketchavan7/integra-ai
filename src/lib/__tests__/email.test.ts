@@ -15,10 +15,11 @@ import {
 describe("email transport and templates (#333)", () => {
   it("redacts raw Stream media URLs while keeping app URLs intact", () => {
     const input =
-      "Recording: https://ohio.stream-io-cdn.com/123/video.mp4?token=secret and app: https://app.integra.ai/meetings/m1";
+      "Recording: https://ohio.stream-io-cdn.com/123/video.mp4?token=secret port: https://ohio.stream-io-cdn.com:443/123/video.mp4?token=s2 and app: https://app.integra.ai/meetings/m1";
     const output = redactStreamMediaUrls(input);
     assert.equal(output.includes("stream-io-cdn.com"), false);
     assert.equal(output.includes("token=secret"), false);
+    assert.equal(output.includes("token=s2"), false);
     assert.equal(output.includes("[redacted media URL]"), true);
     assert.equal(output.includes("https://app.integra.ai/meetings/m1"), true);
   });
@@ -163,6 +164,67 @@ describe("email transport and templates (#333)", () => {
     assert.equal(consoleRes.ok, true);
     assert.equal(consoleRes.provider, "console");
     assert.equal(JSON.stringify(logs).includes("stream-io-cdn.com"), false);
+
+    // Production without RESEND_API_KEY must fail loudly instead of reporting ok: true.
+    const prodMissingRes = await sendEmail(
+      {
+        to: "prod@example.com",
+        subject: "Test",
+        text: "Hello",
+        html: "<p>Hello</p>",
+      },
+      {
+        env: { NODE_ENV: "production" },
+        logger: {
+          info: () => {},
+          error: () => {},
+        },
+      }
+    );
+    assert.equal(prodMissingRes.ok, false);
+    assert.equal(prodMissingRes.provider, "console");
+
+    // Recipient names containing Stream URLs are redacted in all 3 templates.
+    const dirtyName = "Alice https://cdn.getstream.io/avatar.png?sig=1";
+    assert.equal(
+      buildMeetingSummaryEmail({
+        to: "a@example.com",
+        userId: "u1",
+        recipientName: dirtyName,
+        meetingId: "m1",
+        meetingName: "Sync",
+        summary: "Done",
+        baseUrl: "https://integra.example.com",
+      }).text.includes("getstream.io"),
+      false
+    );
+    assert.equal(
+      buildRiskAlertEmail({
+        to: "a@example.com",
+        userId: "u1",
+        recipientName: dirtyName,
+        meetingId: "m1",
+        meetingName: "Sync",
+        highestSeverity: "high",
+        riskCount: 1,
+        summary: "Risk",
+        digestOnly: false,
+        baseUrl: "https://integra.example.com",
+      }).html.includes("getstream.io"),
+      false
+    );
+    assert.equal(
+      buildUpcomingMeetingReminderEmail({
+        to: "a@example.com",
+        userId: "u1",
+        recipientName: dirtyName,
+        meetingId: "m1",
+        meetingName: "Sync",
+        scheduledAt: new Date("2026-12-30T10:15:00.000Z"),
+        baseUrl: "https://integra.example.com",
+      }).text.includes("getstream.io"),
+      false
+    );
 
     let capturedAuth = "";
     const resendRes = await sendEmail(

@@ -620,12 +620,19 @@ export const meetingsProcessing = inngest.createFunction(
               })
               .from(meetingRiskAlerts)
               .where(eq(meetingRiskAlerts.meetingId, event.data.meetingId))
-              .orderBy(asc(meetingRiskAlerts.createdAt))
+              .orderBy(desc(meetingRiskAlerts.createdAt))
               .limit(1),
           ]);
 
           if (!owner?.email || !latestAlert) {
             return { sent: false, reason: "missing_data" };
+          }
+
+          if (
+            latestAlert.highestSeverity !== "high" &&
+            latestAlert.highestSeverity !== "critical"
+          ) {
+            return { sent: false, reason: "below_email_severity_threshold" };
           }
 
           const message = buildRiskAlertEmail({
@@ -943,11 +950,23 @@ export const upcomingMeetingReminders = inngest.createFunction(
       if (Number.isNaN(scheduledAt.getTime())) continue;
 
       const sent = await step.run(`send-reminder-${row.meetingId}`, async () => {
+        const currentPrefs = await getEmailNotificationPreferencesForUser(
+          row.userId
+        );
+        if (!currentPrefs.enabled || !currentPrefs.upcomingRemindersEnabled) {
+          return false;
+        }
+
         const [claimed] = await db
           .update(meetings)
           .set({ reminderSentAt: new Date() })
           .where(
-            and(eq(meetings.id, row.meetingId), isNull(meetings.reminderSentAt))
+            and(
+              eq(meetings.id, row.meetingId),
+              eq(meetings.status, "upcoming"),
+              eq(meetings.scheduledAt, scheduledAt),
+              isNull(meetings.reminderSentAt)
+            )
           )
           .returning({ id: meetings.id });
 

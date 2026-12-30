@@ -28,7 +28,7 @@ export interface EmailConfig {
 const DEFAULT_FROM_ADDRESS = "Integra.AI <notifications@integra.local>";
 const DEFAULT_UNSUBSCRIBE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const RAW_STREAM_URL_PATTERN =
-  /https?:\/\/(?:[^\s"'<>]*\.)?(?:stream-io-cdn\.com|getstream\.io|stream-video-cdn\.com)\/[^\s"'<>)]*/gi;
+  /https?:\/\/(?:[^\s"'<>]*\.)?(?:stream-io-cdn\.com|getstream\.io|stream-video-cdn\.com)(?::\d{1,5})?\/[^\s"'<>)]*/gi;
 
 const VALID_SCOPES = new Set<EmailNotificationScope>([
   "all",
@@ -274,6 +274,18 @@ export async function sendEmail(
     }
   }
 
+  if (config.provider === "console" && (options?.env ?? process.env).NODE_ENV === "production") {
+    logger.error("Email provider is not configured in production", {
+      to: message.to,
+      subject: message.subject,
+    });
+    return {
+      ok: false,
+      provider: "console",
+      error: "Email provider is not configured in production",
+    };
+  }
+
   logger.info("Email notification (console fallback)", {
     from: config.from,
     to: message.to,
@@ -317,12 +329,13 @@ export function buildMeetingSummaryEmail(params: {
   const unsubscribeUrl = buildUnsubscribeUrl(params.userId, "summary", {
     baseUrl: params.baseUrl,
   });
+  const safeRecipientName = redactStreamMediaUrls(params.recipientName);
   const safeMeetingName = redactStreamMediaUrls(params.meetingName);
   const excerpt = truncateExcerpt(params.summary);
 
   const subject = `Meeting summary ready: ${safeMeetingName}`;
   const text = [
-    `Hi ${params.recipientName},`,
+    `Hi ${safeRecipientName},`,
     "",
     `Your summary for "${safeMeetingName}" is ready.`,
     "",
@@ -335,7 +348,7 @@ export function buildMeetingSummaryEmail(params: {
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; line-height: 1.5; color: #111827;">
-      <p>Hi ${escapeHtml(params.recipientName)},</p>
+      <p>Hi ${escapeHtml(safeRecipientName)},</p>
       <p>Your summary for <strong>${escapeHtml(safeMeetingName)}</strong> is ready.</p>
       <blockquote style="margin: 16px 0; padding: 12px 16px; border-left: 3px solid #6366f1; background: #f9fafb; white-space: pre-wrap;">${escapeHtml(excerpt)}</blockquote>
       <p><a href="${escapeHtml(meetingUrl)}" style="color: #4f46e5; font-weight: 600;">Open meeting summary in Integra.AI</a></p>
@@ -372,6 +385,7 @@ export function buildRiskAlertEmail(params: {
   const unsubscribeUrl = buildUnsubscribeUrl(params.userId, "risk", {
     baseUrl: params.baseUrl,
   });
+  const safeRecipientName = redactStreamMediaUrls(params.recipientName);
   const safeMeetingName = redactStreamMediaUrls(params.meetingName);
   const safeSummary = truncateExcerpt(params.summary, 600);
   const severityLabel = params.highestSeverity.toUpperCase();
@@ -385,7 +399,7 @@ export function buildRiskAlertEmail(params: {
     : `A ${severityLabel} risk alert was raised for "${safeMeetingName}" (${params.riskCount} ${params.riskCount === 1 ? "finding" : "findings"}).`;
 
   const text = [
-    `Hi ${params.recipientName},`,
+    `Hi ${safeRecipientName},`,
     "",
     intro,
     "",
@@ -398,7 +412,7 @@ export function buildRiskAlertEmail(params: {
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; line-height: 1.5; color: #111827;">
-      <p>Hi ${escapeHtml(params.recipientName)},</p>
+      <p>Hi ${escapeHtml(safeRecipientName)},</p>
       <p>${escapeHtml(intro)}</p>
       <div style="margin: 16px 0; padding: 12px 16px; border-left: 3px solid #dc2626; background: #fef2f2; white-space: pre-wrap;">${escapeHtml(safeSummary)}</div>
       <p><a href="${escapeHtml(risksUrl)}" style="color: #dc2626; font-weight: 600;">Review risks in Integra.AI</a></p>
@@ -432,12 +446,13 @@ export function buildUpcomingMeetingReminderEmail(params: {
   const unsubscribeUrl = buildUnsubscribeUrl(params.userId, "reminder", {
     baseUrl: params.baseUrl,
   });
+  const safeRecipientName = redactStreamMediaUrls(params.recipientName);
   const safeMeetingName = redactStreamMediaUrls(params.meetingName);
   const scheduledIso = params.scheduledAt.toISOString();
 
   const subject = `Starting soon: ${safeMeetingName}`;
   const text = [
-    `Hi ${params.recipientName},`,
+    `Hi ${safeRecipientName},`,
     "",
     `Reminder: "${safeMeetingName}" is scheduled to start at ${scheduledIso}.`,
     "",
@@ -448,7 +463,7 @@ export function buildUpcomingMeetingReminderEmail(params: {
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; line-height: 1.5; color: #111827;">
-      <p>Hi ${escapeHtml(params.recipientName)},</p>
+      <p>Hi ${escapeHtml(safeRecipientName)},</p>
       <p>Reminder: <strong>${escapeHtml(safeMeetingName)}</strong> is scheduled to start at <strong>${escapeHtml(scheduledIso)}</strong>.</p>
       <p><a href="${escapeHtml(meetingUrl)}" style="color: #4f46e5; font-weight: 600;">Open meeting in Integra.AI</a></p>
       <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 24px 0;" />
