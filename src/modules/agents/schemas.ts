@@ -54,3 +54,12 @@ export const agentsGetManySchema = agentGetOneSchema.pick({
   pageSize: true,
   search: true,
 });
+
+export const agentVersionsSchema = z.object({
+  agentId: z.string().min(1),
+});
+
+export const agentRestoreVersionSchema = z.object({
+  agentId: z.string().min(1),
+  versionId: z.string().min(1),
+});
