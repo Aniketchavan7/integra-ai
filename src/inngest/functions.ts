@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne } from "drizzle-orm";
 import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
@@ -52,6 +52,7 @@ import {
   evaluatePostMeetingRiskAlert,
   extractAndStoreRisks,
   filterNewRisks,
+  persistPostMeetingRiskAlert,
   resolveRiskOwner,
 } from "@/modules/meetings/server/risk-detection";
 
@@ -426,34 +427,110 @@ export const meetingsProcessing = inngest.createFunction(
               .where(eq(riskAlertPreferences.userId, meetingContext.userId));
 
             const preferences = prefRow ?? DEFAULT_RISK_ALERT_PREFERENCES;
+            const alertSourceRisks = preferences.digestOnly
+              ? await tx
+                  .select({
+                    id: meetingRisks.id,
+                    category: meetingRisks.category,
+                    severity: meetingRisks.severity,
+                    title: meetingRisks.title,
+                    confidence: meetingRisks.confidence,
+                    status: meetingRisks.status,
+                  })
+                  .from(meetingRisks)
+                  .where(
+                    and(
+                      eq(meetingRisks.meetingId, event.data.meetingId),
+                      eq(meetingRisks.userId, meetingContext.userId),
+                      eq(meetingRisks.status, "open")
+                    )
+                  )
+              : inserted;
+
             const alertPayload = evaluatePostMeetingRiskAlert(
-              inserted,
+              alertSourceRisks,
               preferences,
               promptMeetingName
             );
 
-            let alertCreated = false;
-            if (alertPayload) {
-              const insertedAlerts = await tx
-                .insert(meetingRiskAlerts)
-                .values({
-                  meetingId: event.data.meetingId,
-                  userId: meetingContext.userId,
-                  highestSeverity: alertPayload.highestSeverity,
-                  riskCount: alertPayload.riskCount,
-                  summary: alertPayload.summary,
-                  riskIds: alertPayload.riskIds,
-                  dedupKey: alertPayload.dedupKey,
-                })
-                .onConflictDoNothing({
-                  target: [
-                    meetingRiskAlerts.meetingId,
-                    meetingRiskAlerts.dedupKey,
-                  ],
-                })
-                .returning({ id: meetingRiskAlerts.id });
-              alertCreated = insertedAlerts.length > 0;
-            }
+            const { alertCreated } = await persistPostMeetingRiskAlert(
+              {
+                findLatestUnackedAlert: async () => {
+                  const [existingUnackedAlert] = await tx
+                    .select({
+                      id: meetingRiskAlerts.id,
+                      dedupKey: meetingRiskAlerts.dedupKey,
+                    })
+                    .from(meetingRiskAlerts)
+                    .where(
+                      and(
+                        eq(meetingRiskAlerts.meetingId, event.data.meetingId),
+                        eq(meetingRiskAlerts.userId, meetingContext.userId),
+                        isNull(meetingRiskAlerts.acknowledgedAt)
+                      )
+                    )
+                    .orderBy(desc(meetingRiskAlerts.createdAt))
+                    .limit(1);
+                  return existingUnackedAlert ?? null;
+                },
+                hasDedupKeyConflict: async (excludeAlertId, dedupKey) => {
+                  const [conflictingAlert] = await tx
+                    .select({ id: meetingRiskAlerts.id })
+                    .from(meetingRiskAlerts)
+                    .where(
+                      and(
+                        eq(meetingRiskAlerts.meetingId, event.data.meetingId),
+                        eq(meetingRiskAlerts.dedupKey, dedupKey),
+                        ne(meetingRiskAlerts.id, excludeAlertId)
+                      )
+                    )
+                    .limit(1);
+                  return Boolean(conflictingAlert);
+                },
+                updateUnackedAlert: async (alertId, payload) => {
+                  const updatedRows = await tx
+                    .update(meetingRiskAlerts)
+                    .set({
+                      highestSeverity: payload.highestSeverity,
+                      riskCount: payload.riskCount,
+                      summary: payload.summary,
+                      riskIds: payload.riskIds,
+                      dedupKey: payload.dedupKey,
+                      updatedAt: new Date(),
+                    })
+                    .where(
+                      and(
+                        eq(meetingRiskAlerts.id, alertId),
+                        isNull(meetingRiskAlerts.acknowledgedAt)
+                      )
+                    )
+                    .returning({ id: meetingRiskAlerts.id });
+                  return updatedRows.length > 0;
+                },
+                insertAlertIfAbsent: async (payload) => {
+                  const insertedAlerts = await tx
+                    .insert(meetingRiskAlerts)
+                    .values({
+                      meetingId: event.data.meetingId,
+                      userId: meetingContext.userId,
+                      highestSeverity: payload.highestSeverity,
+                      riskCount: payload.riskCount,
+                      summary: payload.summary,
+                      riskIds: payload.riskIds,
+                      dedupKey: payload.dedupKey,
+                    })
+                    .onConflictDoNothing({
+                      target: [
+                        meetingRiskAlerts.meetingId,
+                        meetingRiskAlerts.dedupKey,
+                      ],
+                    })
+                    .returning({ id: meetingRiskAlerts.id });
+                  return insertedAlerts.length > 0;
+                },
+              },
+              alertPayload
+            );
 
             return { storedCount: inserted.length, alertCreated };
           });

@@ -470,18 +470,86 @@ export interface AlertCandidateRisk {
   status?: RiskStatus;
 }
 
+export type RiskAlertDeliveryMode = "immediate" | "digest";
+
 export interface PostMeetingRiskAlertPayload {
   highestSeverity: RiskSeverity;
   riskCount: number;
   summary: string;
   riskIds: string[];
   dedupKey: string;
+  deliveryMode: RiskAlertDeliveryMode;
+}
+
+function sortRisksByPriority<T extends AlertCandidateRisk>(risks: readonly T[]): T[] {
+  return [...risks].sort((a, b) => {
+    const severityDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+    if (severityDiff !== 0) {
+      return severityDiff;
+    }
+    const confidenceDiff = b.confidence - a.confidence;
+    if (confidenceDiff !== 0) {
+      return confidenceDiff;
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function formatCategoryBreakdown(risks: readonly AlertCandidateRisk[]): string {
+  const counts = new Map<RiskCategory, number>();
+  for (const risk of risks) {
+    counts.set(risk.category, (counts.get(risk.category) ?? 0) + 1);
+  }
+  return RISK_CATEGORIES.filter((category) => counts.has(category))
+    .map((category) => `${counts.get(category)} ${category}`)
+    .join(", ");
+}
+
+export function buildRiskAlertDedupKey(
+  riskIds: readonly string[],
+  deliveryMode: RiskAlertDeliveryMode
+): string {
+  const normalizedIds = [...new Set(riskIds)].sort();
+  const payload =
+    deliveryMode === "digest"
+      ? `digest:${normalizedIds.join(",")}`
+      : normalizedIds.join(",");
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+export function formatRiskAlertSummary(
+  risks: readonly AlertCandidateRisk[],
+  meetingName: string,
+  deliveryMode: RiskAlertDeliveryMode
+): string {
+  const safeMeetingName = meetingName.trim() || "Meeting";
+  if (risks.length === 0) {
+    return `All tracked risks resolved or removed in ${safeMeetingName}`;
+  }
+  const sorted = sortRisksByPriority(risks);
+  const highestSeverity = sorted[0].severity;
+
+  if (deliveryMode === "digest") {
+    const breakdown = formatCategoryBreakdown(sorted);
+    const label = sorted.length === 1 ? "risk" : "risks";
+    return `Digest (${sorted.length} ${highestSeverity}-priority ${label} in ${safeMeetingName}): ${breakdown}; top: ${sorted[0].title}`;
+  }
+
+  return sorted.length === 1
+    ? `${highestSeverity.toUpperCase()} risk in ${safeMeetingName}: ${sorted[0].title}`
+    : `${sorted.length} ${highestSeverity}-priority risks detected in ${safeMeetingName} (top: ${sorted[0].title})`;
+}
+
+export function isDigestAlertSummary(summary: string): boolean {
+  return summary.startsWith("Digest (");
 }
 
 /**
  * Evaluate newly stored risks against the user's post-meeting alert
  * preferences. Returns null when alerts are disabled or no finding clears
- * the severity, confidence, and category filters.
+ * the severity, confidence, and category filters. When `preferences.digestOnly`
+ * is enabled, groups matching findings into a labeled digest alert payload
+ * instead of silently dropping notifications.
  */
 export function evaluatePostMeetingRiskAlert(
   risks: AlertCandidateRisk[],
@@ -507,20 +575,14 @@ export function evaluatePostMeetingRiskAlert(
     return null;
   }
 
-  const sorted = [...matching].sort(
-    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]
-  );
+  const sorted = sortRisksByPriority(matching);
   const highestSeverity = sorted[0].severity;
   const riskIds = sorted.map((risk) => risk.id).sort();
-  const dedupKey = createHash("sha256")
-    .update(riskIds.join(","))
-    .digest("hex");
-
-  const safeMeetingName = meetingName.trim() || "Meeting";
-  const summary =
-    sorted.length === 1
-      ? `${highestSeverity.toUpperCase()} risk in ${safeMeetingName}: ${sorted[0].title}`
-      : `${sorted.length} ${highestSeverity}-priority risks detected in ${safeMeetingName} (top: ${sorted[0].title})`;
+  const deliveryMode: RiskAlertDeliveryMode = preferences.digestOnly
+    ? "digest"
+    : "immediate";
+  const dedupKey = buildRiskAlertDedupKey(riskIds, deliveryMode);
+  const summary = formatRiskAlertSummary(sorted, meetingName, deliveryMode);
 
   return {
     highestSeverity,
@@ -528,6 +590,304 @@ export function evaluatePostMeetingRiskAlert(
     summary,
     riskIds,
     dedupKey,
+    deliveryMode,
+  };
+}
+
+export interface StoredRiskAlertRecord {
+  id: string;
+  userId: string;
+  meetingId: string;
+  highestSeverity: RiskSeverity;
+  riskCount: number;
+  summary: string;
+  riskIds: string[];
+  acknowledgedAt: Date | null;
+  dedupKey: string;
+}
+
+export interface ReconciledRiskAlertUpdate {
+  id: string;
+  riskIds: string[];
+  riskCount: number;
+  highestSeverity: RiskSeverity;
+  summary: string;
+  acknowledgedAt: Date | null;
+  autoAcknowledged: boolean;
+  dedupKey: string;
+  changed: boolean;
+}
+
+/**
+ * Reconcile a single stored risk alert after one or more risks have been
+ * resolved, dismissed, deleted, or modified. Preserves unrelated users' alerts
+ * and still-open risk IDs, auto-acknowledges alerts with zero remaining open
+ * risks, and behaves idempotently on repeated runs.
+ */
+export function reconcileRiskAlert(
+  alert: StoredRiskAlertRecord,
+  options: {
+    actorUserId?: string;
+    closedOrDeletedRiskIds?: readonly string[];
+    openRisks?: readonly AlertCandidateRisk[];
+    meetingName?: string;
+    digestOnly?: boolean;
+    existingDedupKeys?: ReadonlySet<string>;
+    now?: Date;
+  }
+): ReconciledRiskAlertUpdate {
+  if (
+    options.actorUserId !== undefined &&
+    !hasRiskAccess(alert.userId, options.actorUserId)
+  ) {
+    return {
+      id: alert.id,
+      riskIds: alert.riskIds,
+      riskCount: alert.riskCount,
+      highestSeverity: alert.highestSeverity,
+      summary: alert.summary,
+      acknowledgedAt: alert.acknowledgedAt,
+      autoAcknowledged: false,
+      dedupKey: alert.dedupKey,
+      changed: false,
+    };
+  }
+
+  const closedSet = new Set(options.closedOrDeletedRiskIds ?? []);
+  const openRiskMap = new Map<string, AlertCandidateRisk>();
+  if (options.openRisks) {
+    for (const risk of options.openRisks) {
+      if ((risk.status ?? "open") === "open" && !closedSet.has(risk.id)) {
+        openRiskMap.set(risk.id, risk);
+      }
+    }
+  }
+
+  const originalNormalized = [...new Set(alert.riskIds)].sort();
+  const nextRiskIds = originalNormalized.filter((id) => {
+    if (closedSet.has(id)) {
+      return false;
+    }
+    if (options.openRisks !== undefined) {
+      return openRiskMap.has(id);
+    }
+    return true;
+  });
+
+  const now = options.now ?? new Date();
+  const deliveryMode: RiskAlertDeliveryMode =
+    options.digestOnly ?? isDigestAlertSummary(alert.summary)
+      ? "digest"
+      : "immediate";
+  const meetingLabel = options.meetingName ?? "Meeting";
+
+  if (nextRiskIds.length === 0) {
+    const resolvedAck = alert.acknowledgedAt ?? now;
+    const autoAcknowledged = alert.acknowledgedAt === null;
+    const zeroSummary = formatRiskAlertSummary([], meetingLabel, deliveryMode);
+    const changed =
+      alert.riskIds.length > 0 ||
+      alert.riskCount !== 0 ||
+      alert.acknowledgedAt === null;
+
+    return {
+      id: alert.id,
+      riskIds: [],
+      riskCount: 0,
+      highestSeverity: alert.highestSeverity,
+      summary: changed ? zeroSummary : alert.summary,
+      acknowledgedAt: resolvedAck,
+      autoAcknowledged,
+      dedupKey: alert.dedupKey,
+      changed,
+    };
+  }
+
+  const idsEqual =
+    nextRiskIds.length === originalNormalized.length &&
+    nextRiskIds.every((id, idx) => id === originalNormalized[idx]);
+
+  const remainingOpenRisks = options.openRisks
+    ? nextRiskIds
+        .map((id) => openRiskMap.get(id))
+        .filter((risk): risk is AlertCandidateRisk => risk !== undefined)
+    : [];
+
+  const sortedRemaining =
+    remainingOpenRisks.length > 0
+      ? sortRisksByPriority(remainingOpenRisks)
+      : [];
+  const nextSeverity =
+    sortedRemaining.length > 0
+      ? sortedRemaining[0].severity
+      : alert.highestSeverity;
+  const nextSummary =
+    sortedRemaining.length > 0
+      ? formatRiskAlertSummary(sortedRemaining, meetingLabel, deliveryMode)
+      : alert.summary;
+
+  const changed =
+    !idsEqual ||
+    alert.riskCount !== nextRiskIds.length ||
+    alert.highestSeverity !== nextSeverity ||
+    alert.summary !== nextSummary;
+
+  if (!changed) {
+    return {
+      id: alert.id,
+      riskIds: alert.riskIds,
+      riskCount: alert.riskCount,
+      highestSeverity: alert.highestSeverity,
+      summary: alert.summary,
+      acknowledgedAt: alert.acknowledgedAt,
+      autoAcknowledged: false,
+      dedupKey: alert.dedupKey,
+      changed: false,
+    };
+  }
+
+  const candidateDedupKey = buildRiskAlertDedupKey(nextRiskIds, deliveryMode);
+  const dedupKey =
+    candidateDedupKey !== alert.dedupKey &&
+    options.existingDedupKeys?.has(candidateDedupKey)
+      ? alert.dedupKey
+      : candidateDedupKey;
+
+  return {
+    id: alert.id,
+    riskIds: nextRiskIds,
+    riskCount: nextRiskIds.length,
+    highestSeverity: nextSeverity,
+    summary: nextSummary,
+    acknowledgedAt: alert.acknowledgedAt,
+    autoAcknowledged: false,
+    dedupKey,
+    changed: true,
+  };
+}
+
+export interface ReconcileStoreDeps {
+  loadMeetingAlerts: (
+    userId: string,
+    meetingId: string
+  ) => Promise<StoredRiskAlertRecord[]>;
+  loadOpenMeetingRisks: (
+    userId: string,
+    meetingId: string
+  ) => Promise<AlertCandidateRisk[]>;
+  updateAlert: (update: ReconciledRiskAlertUpdate) => Promise<void>;
+}
+
+/**
+ * Reconcile all persisted alerts referencing a meeting for the owning user
+ * after risks are resolved, dismissed, deleted, or modified.
+ */
+export async function reconcileMeetingRiskAlerts(
+  deps: ReconcileStoreDeps,
+  params: {
+    userId: string;
+    meetingId: string;
+    meetingName: string;
+    closedOrDeletedRiskIds?: readonly string[];
+    digestOnly?: boolean;
+    now?: Date;
+  }
+): Promise<{ updatedCount: number; autoAcknowledgedCount: number }> {
+  const alerts = await deps.loadMeetingAlerts(params.userId, params.meetingId);
+  if (alerts.length === 0) {
+    return { updatedCount: 0, autoAcknowledgedCount: 0 };
+  }
+
+  const openRisks = await deps.loadOpenMeetingRisks(
+    params.userId,
+    params.meetingId
+  );
+  const existingDedupKeys = new Set(alerts.map((alert) => alert.dedupKey));
+
+  let updatedCount = 0;
+  let autoAcknowledgedCount = 0;
+
+  for (const alert of alerts) {
+    const result = reconcileRiskAlert(alert, {
+      actorUserId: params.userId,
+      closedOrDeletedRiskIds: params.closedOrDeletedRiskIds,
+      openRisks,
+      meetingName: params.meetingName,
+      digestOnly: params.digestOnly,
+      existingDedupKeys,
+      now: params.now,
+    });
+
+    if (result.changed) {
+      if (result.dedupKey !== alert.dedupKey) {
+        existingDedupKeys.delete(alert.dedupKey);
+        existingDedupKeys.add(result.dedupKey);
+      }
+      await deps.updateAlert(result);
+      updatedCount += 1;
+      if (result.autoAcknowledged) {
+        autoAcknowledgedCount += 1;
+      }
+    }
+  }
+
+  return { updatedCount, autoAcknowledgedCount };
+}
+
+export interface PersistRiskAlertDeps {
+  findLatestUnackedAlert: () => Promise<{ id: string; dedupKey: string } | null>;
+  hasDedupKeyConflict: (excludeAlertId: string, dedupKey: string) => Promise<boolean>;
+  updateUnackedAlert: (
+    alertId: string,
+    payload: PostMeetingRiskAlertPayload
+  ) => Promise<boolean>;
+  insertAlertIfAbsent: (payload: PostMeetingRiskAlertPayload) => Promise<boolean>;
+}
+
+/**
+ * Persist a post-meeting alert idempotently across retries and concurrent
+ * user acknowledgements:
+ * - For digest mode with an existing unacknowledged alert whose dedupKey already
+ *   matches, treats the retry as a no-op (`alertCreated: false`).
+ * - Updates unacknowledged digest alerts only with an `acknowledgedAt IS NULL`
+ *   guard; if a concurrent acknowledgment claimed the row (`updated === false`),
+ *   falls back to inserting a fresh alert rather than overwriting.
+ */
+export async function persistPostMeetingRiskAlert(
+  deps: PersistRiskAlertDeps,
+  alertPayload: PostMeetingRiskAlertPayload | null
+): Promise<{ alertCreated: boolean; action: "none" | "deduped" | "updated_digest" | "inserted" }> {
+  if (!alertPayload) {
+    return { alertCreated: false, action: "none" };
+  }
+
+  if (alertPayload.deliveryMode === "digest") {
+    const existingUnackedAlert = await deps.findLatestUnackedAlert();
+    if (existingUnackedAlert) {
+      if (existingUnackedAlert.dedupKey === alertPayload.dedupKey) {
+        return { alertCreated: false, action: "deduped" };
+      }
+
+      const conflicting = await deps.hasDedupKeyConflict(
+        existingUnackedAlert.id,
+        alertPayload.dedupKey
+      );
+      if (!conflicting) {
+        const updated = await deps.updateUnackedAlert(
+          existingUnackedAlert.id,
+          alertPayload
+        );
+        if (updated) {
+          return { alertCreated: true, action: "updated_digest" };
+        }
+      }
+    }
+  }
+
+  const inserted = await deps.insertAlertIfAbsent(alertPayload);
+  return {
+    alertCreated: inserted,
+    action: inserted ? "inserted" : "deduped",
   };
 }
 
