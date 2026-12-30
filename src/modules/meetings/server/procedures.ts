@@ -1608,6 +1608,7 @@ export const meetingsRouter = createTRPCRouter({
               transcriptPurgedAt: sql`null::timestamp`.as("transcript_purged_at"),
               recordingPurgedAt: sql`null::timestamp`.as("recording_purged_at"),
               redactedAt: sql`null::timestamp`.as("redacted_at"),
+              reminderSentAt: sql`null::timestamp`.as("reminder_sent_at"),
             })
             .from(agents)
             .where(and(
