@@ -104,9 +104,9 @@ Use your own Neon URL instead of the example. These commands apply the Drizzle s
 
 ### Optional OAuth Variables
 
-OAuth is optional if you use the application's email-and-password sign-in instead.
+OAuth is optional. For email/password-only local development, leave all OAuth variables unset—the social sign-in buttons are hidden automatically on `/sign-in` and `/sign-up`.
 
-To enable either social sign-in provider, configure both variables for that provider in `src/lib/auth.ts`.
+Google and GitHub OAuth providers are enabled **conditionally** via `getOAuthProviderConfiguration` in `src/lib/oauth-providers.ts` (used by `src/lib/auth.ts` and the `/sign-in` and `/sign-up` pages). Values are trimmed, and a provider is enabled and shown in the UI only when both its client ID and client secret are set. If only one variable is set for a provider, an `[auth]` warning is logged on startup and that provider remains disabled.
 
 | Variable | Requirement and purpose | Where to get it / expected value |
 |---|---|---|
