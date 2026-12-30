@@ -56,6 +56,10 @@ import { toTranscriptTRPCError } from "./transcript-trpc-error";
 import { inngest } from "@/inngest/client";
 import { SUMMARY_FAILURE_MESSAGE } from "../utils/summary-processing";
 import {
+  computeSpeakerAnalytics,
+  UNKNOWN_SPEAKER_ID,
+} from "../utils/speaker-analytics";
+import {
   buildDecisionItemUpdate,
   DECISION_ITEM_STATUSES,
   DECISION_ITEM_TYPES,
@@ -478,6 +482,183 @@ export const meetingsRouter = createTRPCRouter({
       });
 
       return transcriptWithSpeakers;
+    }),
+  getSpeakerAnalytics: protectedProcedure
+    .input(z.object({ id: z.string() }))
+    .query(async ({ input, ctx }) => {
+      const emptyAnalytics = {
+        totalTalkTimeMs: 0,
+        totalTurns: 0,
+        speakers: [] as Array<{
+          speakerId: string;
+          name: string;
+          image: string;
+          totalDurationMs: number;
+          turnCount: number;
+          longestMonologueMs: number;
+          percentage: number;
+        }>,
+      };
+
+      const reqContext = extractRequestContext(await headers());
+      const [row] = await db
+        .select({
+          meeting: meetings,
+          policy: meetingAccessPolicies,
+        })
+        .from(meetings)
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(eq(meetings.id, input.id));
+
+      const existingMeeting = row?.meeting ?? null;
+
+      if (!existingMeeting) {
+        await recordMediaAccessEvent({
+          meetingExists: false,
+          targetMeetingId: input.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "meeting_not_found",
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      if (existingMeeting.userId !== ctx.auth.user.id) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "forbidden",
+          policyVersion: row?.policy?.policyVersion ?? 1,
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      const evaluation = evaluateMediaAccess({
+        actorUserId: ctx.auth.user.id,
+        meeting: existingMeeting,
+        policy: row?.policy ?? null,
+        asset: "transcript",
+      });
+
+      if (!evaluation.allowed) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: evaluation.reason,
+          policyVersion: evaluation.policy?.policyVersion ?? null,
+          ...reqContext,
+        });
+        if (evaluation.reason === "asset_missing") {
+          return emptyAnalytics;
+        }
+        throw toMediaTRPCError(evaluation);
+      }
+
+      await recordMediaAccessEvent({
+        meetingExists: true,
+        targetMeetingId: existingMeeting.id,
+        actorUserId: ctx.auth.user.id,
+        assetType: "transcript",
+        action: "transcript_view",
+        outcome: "allowed",
+        policyVersion: evaluation.policy.policyVersion,
+        ...reqContext,
+      });
+
+      let transcript: StreamTranscriptItem[];
+      try {
+        transcript = parseTranscript(
+          await fetchTranscriptText(evaluation.providerUrl, {
+            timeoutMs: 10_000,
+          })
+        );
+      } catch (error) {
+        if (error instanceof TranscriptError && error.code === "EMPTY") {
+          return emptyAnalytics;
+        }
+        throw toTranscriptTRPCError(error);
+      }
+
+      const analytics = computeSpeakerAnalytics(transcript);
+      const speakerIds = analytics.speakers
+        .map((speaker) => speaker.speakerId)
+        .filter((speakerId) => speakerId !== UNKNOWN_SPEAKER_ID);
+
+      const speakerMap = new Map<string, { name: string; image: string }>();
+      if (speakerIds.length > 0) {
+        const [userSpeakers, agentSpeakers] = await Promise.all([
+          db
+            .select({
+              id: user.id,
+              name: user.name,
+              image: user.image,
+            })
+            .from(user)
+            .where(inArray(user.id, speakerIds)),
+          db
+            .select({
+              id: agents.id,
+              name: agents.name,
+            })
+            .from(agents)
+            .where(inArray(agents.id, speakerIds)),
+        ]);
+
+        for (const speaker of userSpeakers) {
+          speakerMap.set(speaker.id, {
+            name: speaker.name,
+            image:
+              speaker.image ??
+              generateAvatarUri({ seed: speaker.name, variant: "initials" }),
+          });
+        }
+
+        for (const speaker of agentSpeakers) {
+          speakerMap.set(speaker.id, {
+            name: speaker.name,
+            image: generateAvatarUri({
+              seed: speaker.name,
+              variant: "botttsNeutral",
+            }),
+          });
+        }
+      }
+
+      return {
+        totalTalkTimeMs: analytics.totalTalkTimeMs,
+        totalTurns: analytics.totalTurns,
+        speakers: analytics.speakers.map((speaker) => {
+          const resolved = speakerMap.get(speaker.speakerId);
+          return {
+            ...speaker,
+            name: resolved?.name ?? "Unknown",
+            image:
+              resolved?.image ??
+              generateAvatarUri({ seed: "Unknown", variant: "initials" }),
+          };
+        }),
+      };
     }),
   getDecisionItems: protectedProcedure
     .input(
@@ -1427,6 +1608,7 @@ export const meetingsRouter = createTRPCRouter({
               transcriptPurgedAt: sql`null::timestamp`.as("transcript_purged_at"),
               recordingPurgedAt: sql`null::timestamp`.as("recording_purged_at"),
               redactedAt: sql`null::timestamp`.as("redacted_at"),
+              reminderSentAt: sql`null::timestamp`.as("reminder_sent_at"),
             })
             .from(agents)
             .where(and(

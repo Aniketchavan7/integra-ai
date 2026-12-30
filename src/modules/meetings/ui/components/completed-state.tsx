@@ -7,6 +7,14 @@ import Markdown from "react-markdown";
 import { toast } from "sonner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  XAxis,
+  YAxis,
+} from "recharts";
+import {
   BookOpenTextIcon,
   FileTextIcon,
   FileVideoIcon,
@@ -19,12 +27,26 @@ import {
   DownloadIcon,
   KeyboardIcon,
   RefreshCwIcon,
+  UsersIcon,
 } from "lucide-react";
 
 import { useTRPC } from "@/trpc/client";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Avatar, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  ChartContainer,
+  ChartTooltip,
+  type ChartConfig,
+} from "@/components/ui/chart";
 import {
   Dialog,
   DialogContent,
@@ -34,11 +56,13 @@ import {
 } from "@/components/ui/dialog";
 import { GeneratedAvatar } from "@/components/generated-avatar";
 import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { MeetingGetOne } from "../../types";
 import { format } from "date-fns";
 import { formatDuration } from "@/lib/utils";
+import { formatTalkDuration } from "../../utils/speaker-analytics";
 import { Transcript } from "./transcript";
 import { ChatProvider } from "./chat-provider";
 import { DecisionRegister } from "./decision-register";
@@ -51,6 +75,21 @@ import { RiskPanel } from "./risk-panel";
 interface Props {
   data: MeetingGetOne;
 }
+
+const SPEAKER_CHART_COLORS = [
+  "var(--chart-1)",
+  "var(--chart-2)",
+  "var(--chart-3)",
+  "var(--chart-4)",
+  "var(--chart-5)",
+] as const;
+
+const speakerChartConfig = {
+  percentage: {
+    label: "Share of talk time",
+    color: "var(--chart-1)",
+  },
+} satisfies ChartConfig;
 
 const VALID_TABS = new Set([
   "summary",
@@ -194,6 +233,24 @@ export const CompletedState = ({ data }: Props) => {
     Boolean(data.mediaPolicy?.revokedAt) ||
     data.mediaPolicy?.allowRecording === false;
 
+  const isTranscriptPolicyBlocked =
+    Boolean(data.mediaPolicy?.revokedAt) ||
+    data.mediaPolicy?.allowTranscript === false;
+
+  const canViewSpeakerAnalytics =
+    Boolean(data.hasTranscript) &&
+    !data.transcriptPurgedAt &&
+    !isTranscriptPolicyBlocked;
+
+  const speakerAnalyticsQuery = useQuery({
+    ...trpc.meetings.getSpeakerAnalytics.queryOptions({ id: data.id }),
+    enabled: canViewSpeakerAnalytics,
+  });
+
+  const isSpeakerAnalyticsForbidden =
+    isTranscriptPolicyBlocked ||
+    speakerAnalyticsQuery.error?.data?.code === "FORBIDDEN";
+
   const {
     mutate: mutateRecordingAccess,
     isPending: isLoadingRecordingAccess,
@@ -236,7 +293,10 @@ export const CompletedState = ({ data }: Props) => {
   const clearSignedRecording = useCallback(() => {
     setSignedRecordingUrl(null);
     setRecordingError(null);
-  }, []);
+    void queryClient.invalidateQueries(
+      trpc.meetings.getSpeakerAnalytics.queryOptions({ id: data.id })
+    );
+  }, [data.id, queryClient, trpc.meetings.getSpeakerAnalytics]);
 
   useEffect(() => {
     setSignedRecordingUrl(null);
@@ -752,6 +812,203 @@ export const CompletedState = ({ data }: Props) => {
               </div>
             </div>
           </div>
+
+          {!data.transcriptPurgedAt && data.hasTranscript && (
+            <Card className="mt-4">
+              <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <UsersIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+                      Speaker participation
+                    </CardTitle>
+                    <CardDescription>
+                      Talk-time breakdown, speaking turns, and longest monologue
+                    </CardDescription>
+                  </div>
+                  {!isSpeakerAnalyticsForbidden &&
+                    speakerAnalyticsQuery.data &&
+                    speakerAnalyticsQuery.data.speakers.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <Badge variant="outline">
+                          {speakerAnalyticsQuery.data.speakers.length}{" "}
+                          {speakerAnalyticsQuery.data.speakers.length === 1
+                            ? "speaker"
+                            : "speakers"}
+                        </Badge>
+                        <Badge variant="outline">
+                          {formatTalkDuration(
+                            speakerAnalyticsQuery.data.totalTalkTimeMs
+                          )}{" "}
+                          spoken
+                        </Badge>
+                        <Badge variant="outline">
+                          {speakerAnalyticsQuery.data.totalTurns}{" "}
+                          {speakerAnalyticsQuery.data.totalTurns === 1
+                            ? "turn"
+                            : "turns"}
+                        </Badge>
+                      </div>
+                    )}
+                </div>
+              </CardHeader>
+              <CardContent>
+                {isSpeakerAnalyticsForbidden ? (
+                  <p
+                    className="text-sm text-muted-foreground"
+                    role="status"
+                  >
+                    {data.mediaPolicy?.revokedAt
+                      ? "Speaker participation analytics are hidden because media access has been revoked for this meeting."
+                      : "Speaker participation analytics are hidden because transcript access is disabled by this meeting's access policy."}
+                  </p>
+                ) : speakerAnalyticsQuery.isPending ? (
+                  <div className="space-y-3">
+                    <Skeleton className="h-[180px] w-full" />
+                    <Skeleton className="h-10 w-full" />
+                  </div>
+                ) : speakerAnalyticsQuery.isError ? (
+                  <p className="text-sm text-muted-foreground" role="alert">
+                    Unable to load speaker participation analytics right now.
+                  </p>
+                ) : speakerAnalyticsQuery.data.speakers.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    No speaker timing data is available for this meeting.
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-5">
+                    <ChartContainer
+                      config={speakerChartConfig}
+                      className="w-full aspect-auto"
+                      style={{
+                        height: `${Math.max(
+                          180,
+                          speakerAnalyticsQuery.data.speakers.length * 44
+                        )}px`,
+                      }}
+                    >
+                      <BarChart
+                        data={speakerAnalyticsQuery.data.speakers}
+                        layout="vertical"
+                        margin={{ left: 8, right: 24, top: 4, bottom: 4 }}
+                      >
+                        <CartesianGrid horizontal={false} strokeDasharray="3 3" />
+                        <XAxis
+                          type="number"
+                          domain={[0, 100]}
+                          tickLine={false}
+                          axisLine={false}
+                          tickFormatter={(value: number) => `${value}%`}
+                        />
+                        <YAxis
+                          type="category"
+                          dataKey="name"
+                          width={120}
+                          tickLine={false}
+                          axisLine={false}
+                        />
+                        <ChartTooltip
+                          cursor={{ fill: "var(--muted)", opacity: 0.4 }}
+                          content={({ active, payload }) => {
+                            if (!active || !payload?.length) return null;
+                            const entry = payload[0]
+                              .payload as (typeof speakerAnalyticsQuery.data.speakers)[number];
+                            return (
+                              <div className="rounded-lg border bg-background px-3 py-2 text-xs shadow-md">
+                                <p className="font-medium mb-1">{entry.name}</p>
+                                <p className="text-muted-foreground">
+                                  Talk time:{" "}
+                                  <span className="font-medium text-foreground">
+                                    {formatTalkDuration(entry.totalDurationMs)} (
+                                    {entry.percentage}%)
+                                  </span>
+                                </p>
+                                <p className="text-muted-foreground">
+                                  Turns:{" "}
+                                  <span className="font-medium text-foreground">
+                                    {entry.turnCount}
+                                  </span>
+                                </p>
+                                <p className="text-muted-foreground">
+                                  Longest monologue:{" "}
+                                  <span className="font-medium text-foreground">
+                                    {formatTalkDuration(entry.longestMonologueMs)}
+                                  </span>
+                                </p>
+                              </div>
+                            );
+                          }}
+                        />
+                        <Bar dataKey="percentage" radius={[0, 4, 4, 0]} maxBarSize={28}>
+                          {speakerAnalyticsQuery.data.speakers.map(
+                            (speaker, index) => (
+                              <Cell
+                                key={speaker.speakerId}
+                                fill={
+                                  SPEAKER_CHART_COLORS[
+                                    index % SPEAKER_CHART_COLORS.length
+                                  ]
+                                }
+                              />
+                            )
+                          )}
+                        </Bar>
+                      </BarChart>
+                    </ChartContainer>
+
+                    <div className="divide-y rounded-md border">
+                      {speakerAnalyticsQuery.data.speakers.map(
+                        (speaker, index) => (
+                          <div
+                            key={speaker.speakerId}
+                            className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 text-sm"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className="size-2.5 shrink-0 rounded-full"
+                                style={{
+                                  backgroundColor:
+                                    SPEAKER_CHART_COLORS[
+                                      index % SPEAKER_CHART_COLORS.length
+                                    ],
+                                }}
+                                aria-hidden="true"
+                              />
+                              <Avatar className="size-6">
+                                <AvatarImage
+                                  src={speaker.image}
+                                  alt={speaker.name}
+                                />
+                              </Avatar>
+                              <span className="truncate font-medium">
+                                {speaker.name}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                              <span>
+                                <strong className="font-medium text-foreground">
+                                  {formatTalkDuration(speaker.totalDurationMs)}
+                                </strong>{" "}
+                                ({speaker.percentage}%)
+                              </span>
+                              <span>
+                                {speaker.turnCount}{" "}
+                                {speaker.turnCount === 1 ? "turn" : "turns"}
+                              </span>
+                              <span>
+                                Longest:{" "}
+                                {formatTalkDuration(speaker.longestMonologueMs)}
+                              </span>
+                            </div>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
       </Tabs>
 
