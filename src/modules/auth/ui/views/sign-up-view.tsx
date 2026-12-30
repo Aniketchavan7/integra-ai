@@ -27,15 +27,19 @@ import {
 } from "@/components/ui/form";
 import { useForm } from "react-hook-form";
 
+const passwordSchema = z.string().min(10, {
+  message: "Password must be at least 10 characters",
+});
+
 const formSchema = z
   .object({
     name: z.string().min(1, { message: "Name is required" }),
     email: z.string().email(),
-    password: z.string().min(10, { message: "Password must be at least 10 characters" }),
-    confirmPassword: z.string().min(1, { message: "Password is required" }),
+    password: passwordSchema,
+    confirmPassword: passwordSchema,
   })
   .refine((data) => data.password === data.confirmPassword, {
-    message: "Password's don't match",
+    message: "Passwords don't match",
     path: ["confirmPassword"],
   });
 
