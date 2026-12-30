@@ -48,9 +48,9 @@ SQL migration files live in `drizzle/`. As of this writing, the directory contai
 | --- | --- |
 | `0000_add_agent_voice.sql` | Initial agent voice column |
 | `0001_webhook_events.sql` | Webhook event deduplication table |
-| `0002_meeting_decision_items.sql` | Historical `0002_*` collision |
-| `0002_meetings_scheduled_at.sql` | Historical `0002_*` collision |
-| `0002_preserve_meetings.sql` | Historical `0002_*` collision |
+| `0002_meeting_decision_items.sql` | Decision items and questions (historical `0002_*` collision) |
+| `0002_meetings_scheduled_at.sql` | Scheduled meeting timestamp column (historical `0002_*` collision) |
+| `0002_preserve_meetings.sql` | Preserve meetings on agent deletion (historical `0002_*` collision) |
 | `0003_meeting_tasks.sql` | Meeting tasks |
 | `0004_media_access_policies.sql` | Media access policies and audit logs |
 | `0005_meeting_risks.sql` | Meeting risks and alerts |
@@ -93,6 +93,8 @@ DATABASE_URL="postgresql://DEV_USER:DEV_PASSWORD@DEV_HOST/DEV_DATABASE?sslmode=r
 ```
 
 Never run `db:push` with a production `DATABASE_URL`, and never commit `.env*` files.
+
+Note that `package.json` defines no `db:generate` or `db:migrate` script: `npm run db:push` synchronizes `src/db/schema.ts` directly with the target database, while SQL migration files under `drizzle/` are maintained and applied separately.
 
 ## Troubleshooting common local errors
 

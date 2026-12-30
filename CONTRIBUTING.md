@@ -761,7 +761,9 @@ Other schema enums and values:
 Kit at `./src/db/schema.ts`, selects the PostgreSQL dialect, and sets
 `./drizzle` as its output directory. It reads the connection URL from
 `DATABASE_URL`. The runtime database client in `src/db/index.ts` also reads
-`DATABASE_URL` and uses Drizzle's Neon HTTP driver.
+`DATABASE_URL` and uses `drizzle-orm/neon-serverless` (HTTP fetch for
+standalone queries via `poolQueryViaFetch = true`, and WebSockets for
+interactive transactions).
 
 For the application, configure `DATABASE_URL` in `.env.local` as shown in
 [`env.example`](env.example). Drizzle Kit's config loads dotenv's default
