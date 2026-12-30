@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Markdown from "react-markdown";
 import { toast } from "sonner";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpenTextIcon,
   FileTextIcon,
@@ -12,8 +13,15 @@ import {
   ClockFadingIcon,
   SparklesIcon,
   CopyIcon,
+  ListChecksIcon,
+  ShieldCheckIcon,
+  ShieldAlertIcon,
+  DownloadIcon,
+  RefreshCwIcon,
 } from "lucide-react";
 
+import { useTRPC } from "@/trpc/client";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { GeneratedAvatar } from "@/components/generated-avatar";
@@ -25,17 +33,172 @@ import { format } from "date-fns";
 import { formatDuration } from "@/lib/utils";
 import { Transcript } from "./transcript";
 import { ChatProvider } from "./chat-provider";
+import { DecisionRegister } from "./decision-register";
+import {
+  MediaAccessPanel,
+  triggerSignedDownload,
+} from "./media-access-panel";
+import { RiskPanel } from "./risk-panel";
 
 interface Props {
   data: MeetingGetOne;
 }
 
+const VALID_TABS = new Set([
+  "summary",
+  "transcript",
+  "recording",
+  "chat",
+  "decisions",
+  "risks",
+  "access",
+]);
+
 export const CompletedState = ({ data }: Props) => {
+  const trpc = useTRPC();
+  const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState("summary");
   const [currentTimeMs, setCurrentTimeMs] = useState<number | null>(null);
+  const [signedRecordingUrl, setSignedRecordingUrl] = useState<string | null>(
+    null
+  );
+  const [recordingError, setRecordingError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const requestedTab = new URLSearchParams(window.location.search).get("tab");
+    if (requestedTab && VALID_TABS.has(requestedTab)) {
+      if (requestedTab === "chat" && !data.agent) return;
+      setActiveTab(requestedTab);
+    }
+  }, [data.agent]);
+
+  const openRisksQuery = useQuery(
+    trpc.meetings.getRisks.queryOptions({
+      meetingId: data.id,
+      status: "open",
+    })
+  );
+  const alertsQuery = useQuery(
+    trpc.meetings.getRiskAlerts.queryOptions({
+      meetingId: data.id,
+    })
+  );
+  const acknowledgeAlert = useMutation(
+    trpc.meetings.acknowledgeRiskAlert.mutationOptions({
+      onSuccess: async () => {
+        await Promise.all([
+          queryClient.invalidateQueries(
+            trpc.meetings.getRiskAlerts.queryOptions({ meetingId: data.id })
+          ),
+          queryClient.invalidateQueries(
+            trpc.meetings.getRiskAlerts.queryOptions({})
+          ),
+        ]);
+      },
+      onError: (error) => toast.error(error.message),
+    })
+  );
+
+  const openRiskCount = openRisksQuery.data?.length ?? 0;
+  const activeAlert = alertsQuery.data?.[0];
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
+
+  const isRecordingPolicyBlocked =
+    Boolean(data.mediaPolicy?.revokedAt) ||
+    data.mediaPolicy?.allowRecording === false;
+
+  const {
+    mutate: mutateRecordingAccess,
+    isPending: isLoadingRecordingAccess,
+  } = useMutation(
+    trpc.meetings.requestMediaAccess.mutationOptions({
+      onSuccess: (result) => {
+        setSignedRecordingUrl(result.url);
+        setRecordingError(null);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+      onError: (error) => {
+        setSignedRecordingUrl(null);
+        setRecordingError(error.message);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+    })
+  );
+
+  const downloadRecording = useMutation(
+    trpc.meetings.requestMediaAccess.mutationOptions({
+      onSuccess: (result) => {
+        triggerSignedDownload(result.url);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+      onError: (error) => {
+        toast.error(error.message);
+        void queryClient.invalidateQueries(
+          trpc.meetings.getMediaAccessLogs.queryOptions({ meetingId: data.id })
+        );
+      },
+    })
+  );
+
+  const clearSignedRecording = useCallback(() => {
+    setSignedRecordingUrl(null);
+    setRecordingError(null);
+  }, []);
+
+  useEffect(() => {
+    setSignedRecordingUrl(null);
+    setRecordingError(null);
+  }, [
+    data.id,
+    data.mediaPolicy?.policyVersion,
+    data.mediaPolicy?.revokedAt,
+    data.mediaPolicy?.allowRecording,
+  ]);
+
+  const requestRecordingLink = useCallback(() => {
+    if (!data.hasRecording || isRecordingPolicyBlocked) {
+      return;
+    }
+    setRecordingError(null);
+    mutateRecordingAccess({
+      meetingId: data.id,
+      asset: "recording",
+    });
+  }, [
+    data.hasRecording,
+    data.id,
+    isRecordingPolicyBlocked,
+    mutateRecordingAccess,
+  ]);
+
+  useEffect(() => {
+    if (
+      activeTab === "recording" &&
+      data.hasRecording &&
+      !isRecordingPolicyBlocked &&
+      !signedRecordingUrl &&
+      !isLoadingRecordingAccess &&
+      !recordingError
+    ) {
+      requestRecordingLink();
+    }
+  }, [
+    activeTab,
+    data.hasRecording,
+    isRecordingPolicyBlocked,
+    signedRecordingUrl,
+    isLoadingRecordingAccess,
+    recordingError,
+    requestRecordingLink,
+  ]);
 
   const seekPendingTimestamp = useCallback((video: HTMLVideoElement) => {
     const targetSeconds = pendingSeekRef.current;
@@ -60,8 +223,17 @@ export const CompletedState = ({ data }: Props) => {
   }, []);
 
   const handleTimestampClick = (timestampMs: number) => {
-    if (!data.recordingUrl) {
+    if (!data.hasRecording) {
       toast.error("Recording is not available for this meeting.");
+      return;
+    }
+
+    if (isRecordingPolicyBlocked) {
+      toast.error(
+        data.mediaPolicy?.revokedAt
+          ? "Media access has been revoked for this meeting."
+          : "Recording access is disabled by meeting policy."
+      );
       return;
     }
 
@@ -96,7 +268,7 @@ export const CompletedState = ({ data }: Props) => {
     if (video && video.readyState >= 1) {
       seekPendingTimestamp(video);
     }
-  }, [activeTab, seekPendingTimestamp]);
+  }, [activeTab, seekPendingTimestamp, signedRecordingUrl]);
 
   const handleCopySummary = useCallback(async () => {
     const summary = data.summary;
@@ -127,11 +299,48 @@ export const CompletedState = ({ data }: Props) => {
 
   const handleVideoError = () => {
     pendingSeekRef.current = null;
+    setSignedRecordingUrl(null);
+    setRecordingError(
+      "Unable to load the meeting recording. The link may have expired or access was revoked."
+    );
     toast.error("Unable to load the meeting recording.");
   };
 
   return (
     <div className="flex flex-col gap-y-4">
+      {activeAlert && (
+        <Alert className="bg-amber-50/70 border-amber-300">
+          <ShieldAlertIcon className="size-4 text-amber-700" aria-hidden="true" />
+          <AlertTitle className="flex flex-wrap items-center justify-between gap-2">
+            <span>Post-meeting risk alert</span>
+            <Badge variant="destructive" className="text-[10px] uppercase">
+              {activeAlert.highestSeverity}
+            </Badge>
+          </AlertTitle>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span>{activeAlert.summary}</span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setActiveTab("risks")}
+              >
+                Review risks
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={acknowledgeAlert.isPending}
+                onClick={() => acknowledgeAlert.mutate({ id: activeAlert.id })}
+              >
+                Dismiss alert
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <div className="bg-white rounded-lg border px-3">
           <ScrollArea>
@@ -162,10 +371,40 @@ export const CompletedState = ({ data }: Props) => {
 
               <TabsTrigger
                 value="chat"
+                disabled={!data.agent}
                 className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
               >
                 <SparklesIcon />
                 Ask AI
+              </TabsTrigger>
+
+              <TabsTrigger
+                value="decisions"
+                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
+              >
+                <ListChecksIcon />
+                Decisions
+              </TabsTrigger>
+
+              <TabsTrigger
+                value="risks"
+                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
+              >
+                <ShieldAlertIcon />
+                Risks
+                {openRiskCount > 0 && (
+                  <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
+                    {openRiskCount}
+                  </Badge>
+                )}
+              </TabsTrigger>
+
+              <TabsTrigger
+                value="access"
+                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
+              >
+                <ShieldCheckIcon />
+                Access &amp; Audit
               </TabsTrigger>
             </TabsList>
 
@@ -174,40 +413,132 @@ export const CompletedState = ({ data }: Props) => {
         </div>
 
         <TabsContent value="chat">
-          <ChatProvider meetingId={data.id} meetingName={data.name} />
+          {data.agent && <ChatProvider meetingId={data.id} meetingName={data.name} />}
         </TabsContent>
 
-        <TabsContent value="transcript">
-          <Transcript
+        <TabsContent value="decisions">
+          <DecisionRegister meetingId={data.id} />
+        </TabsContent>
+
+        <TabsContent value="risks">
+          <RiskPanel
             meetingId={data.id}
-            currentTimeMs={currentTimeMs}
             onTimestampClick={handleTimestampClick}
           />
         </TabsContent>
 
+        <TabsContent value="access">
+          <MediaAccessPanel
+            meetingId={data.id}
+            onPolicyUpdated={clearSignedRecording}
+          />
+        </TabsContent>
+
+        <TabsContent value="transcript">
+          {data.transcriptPurgedAt ? (
+            <div className="bg-white rounded-lg border px-4 py-5">
+              <p className="text-sm text-muted-foreground">
+                Transcript was purged on{" "}
+                {format(new Date(data.transcriptPurgedAt), "PPP p")} per
+                retention/deletion policy.
+              </p>
+            </div>
+          ) : (
+            <Transcript
+              meetingId={data.id}
+              currentTimeMs={currentTimeMs}
+              onTimestampClick={handleTimestampClick}
+              hasTranscript={data.hasTranscript}
+            />
+          )}
+        </TabsContent>
+
         <TabsContent value="recording" forceMount>
-          <div className="bg-white rounded-lg border px-4 py-5">
-            {data.recordingUrl ? (
-              <video
-                ref={videoRef}
-                src={data.recordingUrl}
-                className="w-full rounded-lg"
-                controls
-                preload="metadata"
-                onLoadedMetadata={(event) =>
-                  seekPendingTimestamp(event.currentTarget)
-                }
-                onTimeUpdate={(event) =>
-                  setCurrentTimeMs(event.currentTarget.currentTime * 1000)
-                }
-                onSeeked={(event) =>
-                  setCurrentTimeMs(event.currentTarget.currentTime * 1000)
-                }
-                onError={handleVideoError}
-              />
-            ) : (
+          <div className="bg-white rounded-lg border px-4 py-5 flex flex-col gap-y-4">
+            {data.recordingPurgedAt ? (
+              <p className="text-sm text-muted-foreground">
+                Recording was deleted on{" "}
+                {format(new Date(data.recordingPurgedAt), "PPP p")} per
+                retention/deletion policy.
+              </p>
+            ) : !data.hasRecording ? (
               <p className="text-sm text-muted-foreground">
                 Recording is not available for this meeting.
+              </p>
+            ) : isRecordingPolicyBlocked ? (
+              <div className="flex flex-col items-start gap-2 rounded-md border p-4" role="alert">
+                <p className="text-sm font-medium">Recording access restricted</p>
+                <p className="text-sm text-muted-foreground">
+                  {data.mediaPolicy?.revokedAt
+                    ? "Media access has been revoked for this meeting. Restore access in the Access & Audit tab to play or download the recording."
+                    : "Recording access is currently disabled by this meeting's access policy."}
+                </p>
+              </div>
+            ) : recordingError ? (
+              <div className="flex flex-col items-start gap-3 rounded-md border p-4" role="alert">
+                <p className="text-sm text-muted-foreground">{recordingError}</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={requestRecordingLink}
+                  disabled={isLoadingRecordingAccess}
+                >
+                  <RefreshCwIcon className="size-4" aria-hidden="true" />
+                  Reload Recording
+                </Button>
+              </div>
+            ) : signedRecordingUrl ? (
+              <>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={requestRecordingLink}
+                    disabled={isLoadingRecordingAccess}
+                  >
+                    <RefreshCwIcon className="size-4" aria-hidden="true" />
+                    Refresh Link
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={downloadRecording.isPending}
+                    onClick={() =>
+                      downloadRecording.mutate({
+                        meetingId: data.id,
+                        asset: "recording",
+                        download: true,
+                      })
+                    }
+                  >
+                    <DownloadIcon className="size-4" aria-hidden="true" />
+                    Download Recording
+                  </Button>
+                </div>
+                <video
+                  ref={videoRef}
+                  src={signedRecordingUrl}
+                  className="w-full rounded-lg"
+                  controls
+                  preload="metadata"
+                  onLoadedMetadata={(event) =>
+                    seekPendingTimestamp(event.currentTarget)
+                  }
+                  onTimeUpdate={(event) =>
+                    setCurrentTimeMs(event.currentTarget.currentTime * 1000)
+                  }
+                  onSeeked={(event) =>
+                    setCurrentTimeMs(event.currentTarget.currentTime * 1000)
+                  }
+                  onError={handleVideoError}
+                />
+              </>
+            ) : (
+              <p className="text-sm text-muted-foreground" role="status">
+                Preparing authorized recording stream…
               </p>
             )}
           </div>
@@ -221,17 +552,21 @@ export const CompletedState = ({ data }: Props) => {
               </h2>
 
               <div className="flex gap-x-2 items-center">
-                <Link
-                  href={`/agents/${data.agent.id}`}
-                  className="flex items-center gap-x-2 underline underline-offset-4 capitalize"
-                >
-                  <GeneratedAvatar
-                    variant="botttsNeutral"
-                    seed={data.agent.name}
-                    className="size-5"
-                  />
-                  {data.agent.name}
-                </Link>{" "}
+                {data.agent ? (
+                  <Link
+                    href={`/agents/${data.agent.id}`}
+                    className="flex items-center gap-x-2 underline underline-offset-4 capitalize"
+                  >
+                    <GeneratedAvatar
+                      variant="botttsNeutral"
+                      seed={data.agent.name}
+                      className="size-5"
+                    />
+                    {data.agent.name}
+                  </Link>
+                ) : (
+                  <span className="text-sm text-muted-foreground">Agent deleted</span>
+                )}
                 <p>{data.startedAt ? format(data.startedAt, "PPP") : ""}</p>
               </div>
 
@@ -261,7 +596,13 @@ export const CompletedState = ({ data }: Props) => {
               </Badge>
 
               <div>
-                <Markdown
+                {data.redactedAt ? (
+                  <p className="text-sm text-muted-foreground">
+                    Meeting summary and assets were redacted on{" "}
+                    {format(new Date(data.redactedAt), "PPP p")}.
+                  </p>
+                ) : (
+                  <Markdown
                   components={{
                     h1: (props) => (
                       <h1 className="text-2xl font-medium mb-6" {...props} />
@@ -307,6 +648,7 @@ export const CompletedState = ({ data }: Props) => {
                 >
                   {data.summary}
                 </Markdown>
+                )}
               </div>
             </div>
           </div>

@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { toast } from "sonner";
 import { useState } from "react";
+import { format } from "date-fns";
+import { CalendarDaysIcon, XIcon } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,8 +12,14 @@ import { useTRPC } from "@/trpc/client";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
+import { Calendar } from "@/components/ui/calendar";
 import { CommandSelect } from "@/components/command-select";
 import { GeneratedAvatar } from "@/components/generated-avatar";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import {
   Form,
   FormControl,
@@ -23,26 +31,37 @@ import {
 } from "@/components/ui/form";
 
 import { MeetingGetOne } from "../../types";
-import { meetingsInsertSchema } from "../../schemas";
+import {
+  MEETING_NAME_MAX_LENGTH,
+  meetingsInsertSchema,
+} from "../../schemas";
+import {
+  combineLocalDateAndTime,
+  parseScheduledAt,
+} from "../../utils/meeting-schedule";
 
+import type { AgentGetOne } from "@/modules/agents/types";
 import { NewAgentDialog } from "@/modules/agents/ui/components/new-agent-dialog";
 
 interface MeetingFormProps {
   onSuccess?: (id?: string) => void;
   onCancel?: () => void;
   initialValues?: MeetingGetOne;
+  defaultAgent?: Pick<AgentGetOne, "id" | "name">;
 }
 
 export const MeetingForm = ({
   onSuccess,
   onCancel,
   initialValues,
+  defaultAgent,
 }: MeetingFormProps) => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
 
   const [openNewAgentDialog, setOpenNewAgentDialog] = useState(false);
   const [agentSearch, setAgentSearch] = useState("");
+  const [scheduledDatePickerOpen, setScheduledDatePickerOpen] = useState(false);
 
   const agents = useQuery(
     trpc.agents.getMany.queryOptions({
@@ -51,12 +70,20 @@ export const MeetingForm = ({
     })
   );
 
+  // The current agent may be outside the first page of results.
+  const items = agents.data?.items ?? [];
+  const agentOptions =
+    defaultAgent && !agentSearch && !items.some(({ id }) => id === defaultAgent.id)
+      ? [defaultAgent, ...items]
+      : items;
+
   const createMeeting = useMutation(
     trpc.meetings.create.mutationOptions({
       onSuccess: async (data) => {
         toast.success("Meeting created!");
         await Promise.all([
-          queryClient.invalidateQueries(trpc.meetings.getMany.queryOptions({})),
+          queryClient.invalidateQueries(trpc.meetings.getMany.pathFilter()),
+          queryClient.invalidateQueries(trpc.agents.getOne.pathFilter()),
           queryClient.invalidateQueries(trpc.dashboard.getOverview.queryOptions()),
         ]);
 
@@ -107,8 +134,9 @@ export const MeetingForm = ({
     resolver: zodResolver(meetingsInsertSchema),
     defaultValues: {
       name: initialValues?.name ?? "",
-      agentId: initialValues?.agentId ?? "",
+      agentId: initialValues?.agentId ?? defaultAgent?.id ?? "",
       agenda: initialValues?.agenda ?? "",
+      scheduledAt: initialValues?.scheduledAt ?? null,
     },
   });
 
@@ -137,9 +165,12 @@ export const MeetingForm = ({
                 <FormControl>
                   <Input
                     {...field}
-                    placeholder="Enter meeting name (e.g., Math Cosultations)"
+                    placeholder="Enter meeting name (e.g., Math Consultations)"
                   />
                 </FormControl>
+                <FormDescription>
+                  Up to {MEETING_NAME_MAX_LENGTH.toLocaleString("en-US")} characters.
+                </FormDescription>
                 <FormMessage />
               </FormItem>
             )}
@@ -152,7 +183,7 @@ export const MeetingForm = ({
                 <FormLabel>Agent</FormLabel>
                 <FormControl>
                   <CommandSelect
-                    options={(agents.data?.items ?? []).map((agent) => ({
+                    options={agentOptions.map((agent) => ({
                       id: agent.id,
                       value: agent.id,
                       children: (
@@ -205,6 +236,114 @@ export const MeetingForm = ({
                 <FormMessage />
               </FormItem>
             )}
+          />
+          <FormField
+            name="scheduledAt"
+            control={form.control}
+            render={({ field }) => {
+              const scheduledDate = parseScheduledAt(field.value);
+
+              const handleDateSelect = (date: Date | undefined) => {
+                if (!date) {
+                  field.onChange(null);
+                  return;
+                }
+
+                const time = scheduledDate
+                  ? format(scheduledDate, "HH:mm")
+                  : format(new Date(), "HH:mm");
+                const nextDate = combineLocalDateAndTime(date, time);
+                if (!nextDate) {
+                  toast.error(
+                    "That local time does not exist on the selected date. Choose another time."
+                  );
+                  return;
+                }
+
+                field.onChange(nextDate.toISOString());
+                setScheduledDatePickerOpen(false);
+              };
+
+              const handleTimeChange = (time: string) => {
+                if (!time) {
+                  field.onChange(null);
+                  return;
+                }
+                if (!scheduledDate) return;
+
+                const nextDate = combineLocalDateAndTime(scheduledDate, time);
+                if (!nextDate) {
+                  toast.error(
+                    "That local time does not exist on the selected date. Choose another time."
+                  );
+                  return;
+                }
+
+                field.onChange(nextDate.toISOString());
+              };
+
+              return (
+                <FormItem>
+                  <FormLabel>Scheduled start (optional)</FormLabel>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Popover
+                      open={scheduledDatePickerOpen}
+                      onOpenChange={setScheduledDatePickerOpen}
+                    >
+                      <PopoverTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          aria-label="Select scheduled meeting date"
+                          aria-expanded={scheduledDatePickerOpen}
+                        >
+                          <CalendarDaysIcon className="size-4" />
+                          {scheduledDate
+                            ? format(scheduledDate, "MMM d, yyyy")
+                            : "Choose date"}
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent className="w-auto p-0" align="start">
+                        <Calendar
+                          mode="single"
+                          selected={scheduledDate ?? undefined}
+                          onSelect={handleDateSelect}
+                          autoFocus
+                        />
+                      </PopoverContent>
+                    </Popover>
+                    <Input
+                      type="time"
+                      aria-label="Scheduled meeting time in your local time zone"
+                      value={
+                        scheduledDate ? format(scheduledDate, "HH:mm") : ""
+                      }
+                      onChange={(event) =>
+                        handleTimeChange(event.target.value)
+                      }
+                      disabled={!scheduledDate}
+                      className="w-36"
+                    />
+                    {field.value && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => field.onChange(null)}
+                        aria-label="Clear scheduled meeting time"
+                      >
+                        <XIcon className="size-4" />
+                      </Button>
+                    )}
+                  </div>
+                  <FormDescription>
+                    The selected date and time use your local time zone and are
+                    saved as the corresponding UTC instant.
+                  </FormDescription>
+                  <FormMessage />
+                </FormItem>
+              );
+            }}
           />
           <div className="flex justify-between gap-x-2">
             {onCancel && (

@@ -165,6 +165,26 @@ The project uses npm and declares React 19. Install dependencies using the peer-
 npm install --legacy-peer-deps
 ```
 
+### Run Tests
+
+The TypeScript unit tests use Node's built-in test runner with the repository's
+`tsx` development dependency. Use Node.js 22.22.0 or newer. After installing
+dependencies, run the full maintained `*.test.ts` suite with:
+
+```bash
+npm test
+```
+
+To run an individual supported suite:
+
+```bash
+npm run test:call-duration
+npm run test:decision-items
+```
+
+These commands run only their respective focused test files; `npm test` runs
+all matching TypeScript test files under `src/**/__tests__`.
+
 ### Start the Next.js Application
 
 Start the local development server:
@@ -224,17 +244,32 @@ See [Inngest Background Event Processing and Summarizer Workflow](docs/inngest-w
 
 ### Database Setup
 
-Set `DATABASE_URL` to your Neon PostgreSQL connection string in `.env.local` for the application.
+Integra.AI uses [Drizzle ORM](https://orm.drizzle.team/) with Neon
+PostgreSQL. The schema is defined in
+[`src/db/schema.ts`](src/db/schema.ts), and
+[`drizzle.config.ts`](drizzle.config.ts) configures the Drizzle Kit CLI.
+For table definitions, relationships, cascade behavior, and safe schema
+workflows, see [Database Architecture & Drizzle ORM in CONTRIBUTING.md](CONTRIBUTING.md#database-architecture--drizzle-orm).
+
+Set `DATABASE_URL` to your Neon PostgreSQL connection string in `.env.local`
+for the application.
 
 Use the URL supplied by Neon, including its SSL configuration. The template uses `sslmode=require`.
 
 The application uses the Neon HTTP driver and does not configure a `pg.Pool` or application-level pool size.
 
-Run the following command with `DATABASE_URL` available in the shell to apply the Drizzle schema:
+With `DATABASE_URL` available to Drizzle Kit, run these existing database
+commands:
 
 ```bash
 npm run db:push
+npm run db:studio
 ```
+
+`db:push` synchronizes the schema with the database selected by
+`DATABASE_URL`; `db:studio` opens Drizzle Studio to inspect its records. See
+[Drizzle CLI Environment Configuration](#drizzle-cli-environment-configuration)
+for how to provide the URL to CLI commands.
 
 ### Start and Verify the Application
 
@@ -255,7 +290,9 @@ npm run dev
 | `npm run db:push` | Applies the Drizzle schema to the database. |
 | `npm run db:studio` | Opens Drizzle Studio. |
 | `npm run dev:webhook` | Starts the configured ngrok tunnel. |
+| `npm test` | Runs all maintained TypeScript test files under `src/**/__tests__`. |
 | `npm run test:call-duration` | Runs the call-duration tests. |
+| `npm run test:decision-items` | Runs the meeting decision-items tests. |
 
 For `dev:webhook` to work, configure your own ngrok static domain in the `dev:webhook` script in `package.json`.
 
@@ -269,6 +306,7 @@ For `dev:webhook` to work, configure your own ngrok static domain in the `dev:we
 
 ## 📚 Documentation
 
+- [Home dashboard analytics](docs/dashboard-analytics.md) covers meeting metrics, PostgreSQL aggregations, and Recharts visualizations.
 - **Stream Integration Guide:** [Stream Video and Chat SDK Integration](docs/stream-integration.md) — credentials, tokens, providers, webhooks, and local setup.
 - **Inngest Workflows:** [Inngest Background Event Processing and Summarizer Workflow](docs/inngest-workflows.md) — client setup, `meetings/processing` workflow steps, failure handling, manual retries, and local event simulation.
 - **App Router and Hydration:** [Next.js App Router Routes and RSC Hydration](docs/app-router-and-hydration.md) — route map, layout hierarchy, and server/client query hydration patterns.
