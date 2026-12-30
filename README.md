@@ -315,6 +315,7 @@ For `dev:webhook` to work, configure your own ngrok static domain in the `dev:we
 - **Authentication Guide:** [Better Auth Authentication and Sessions](docs/authentication.md) — configuration, client flows, protected tRPC procedures, sessions, and local setup.
 - **Live-agent details:** [Live AI Agent and OpenAI Realtime Architecture](CONTRIBUTING.md#live-ai-agent-and-openai-realtime-architecture).
 - **tRPC API Reference:** [tRPC API Reference](docs/trpc-api-reference.md).
+- **Outbound Webhooks:** [Outbound Webhook Subscriptions, Payloads, and Signature Verification](docs/outbound-webhooks.md) — subscription setup, lifecycle event payloads, delivery headers, HMAC-SHA256 verification, retries, and security.
 
 ## 🛠️ Troubleshooting
 
