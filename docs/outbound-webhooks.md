@@ -200,7 +200,7 @@ Each webhook request is an HTTPS POST with a JSON body and the following headers
 | `X-Integra-Timestamp` | Unix timestamp in seconds used for signing. |
 | `X-Integra-Signature` | HMAC-SHA256 signature header. |
 
-A delivery key identifies the event and subscription combination. Use `X-Integra-Delivery` to deduplicate deliveries so that processing the same delivery more than once does not repeat business operations.
+The signed request body contains an `id` that uniquely identifies the event. Deduplicate deliveries using this body `id`, scoped to the subscription whose secret verified the request. Do not deduplicate on `X-Integra-Delivery` or `X-Integra-Event-Id`, because these headers are not covered by the signature.
 
 The same delivery idempotency key is retained when a delivery is retried.
 
@@ -489,7 +489,7 @@ In production, webhook secret encryption and decryption do not fall back to `BET
 
 In development and test environments, if `WEBHOOK_ENCRYPTION_KEY` is not set, the implementation falls back to `BETTER_AUTH_SECRET`.
 
-**Do not replace the production encryption key without first re-encrypting existing active webhook secret rows.** Existing ciphertext will no longer be decryptable using a different key.
+**Do not replace the production encryption key without first re-encrypting existing active webhook secret rows.** Existing ciphertext will no longer be decryptable using a different key. Follow the [Webhook Secret Encryption & Key Rotation Runbook](WEBHOOK_ENCRYPTION_ROTATION.md) for the required re-encryption procedure.
 
 ## Security Recommendations
 
@@ -497,7 +497,7 @@ In development and test environments, if `WEBHOOK_ENCRYPTION_KEY` is not set, th
 - Verify the signature before parsing or processing the request body.
 - Enforce the five-minute timestamp tolerance, or a suitably strict tolerance for your deployment.
 - Store signing secrets securely and rotate them if exposure is suspected.
-- Deduplicate deliveries using `X-Integra-Delivery`.
+- Deduplicate deliveries using the signed request body's `id`, scoped to the subscription whose secret verified the request. Do not rely on `X-Integra-Delivery` or `X-Integra-Event-Id` for deduplication.
 - Return a successful 2xx response after accepting a valid event for processing.
 - Keep webhook secrets and encryption keys out of source control and client-side code.
 - Treat transcript and meeting data as sensitive, and enable transcript inclusion only when required.
