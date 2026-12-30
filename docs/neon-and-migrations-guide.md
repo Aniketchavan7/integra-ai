@@ -95,7 +95,9 @@ DATABASE_URL="postgresql://DEV_USER:DEV_PASSWORD@DEV_HOST/DEV_DATABASE?sslmode=r
 DATABASE_URL="postgresql://DEV_USER:DEV_PASSWORD@DEV_HOST/DEV_DATABASE?sslmode=require" npm run db:studio
 ```
 
-Never run `db:push` with a production `DATABASE_URL`, and never commit `.env*` files.
+Do not run `db:push` against a production `DATABASE_URL` during local development. For production schema changes, follow the procedure in [`docs/deployment.md`](deployment.md).
+
+Never commit `.env*` files.
 
 Note that `package.json` defines no `db:generate` or `db:migrate` script: `npm run db:push` synchronizes `src/db/schema.ts` directly with the target database, while SQL migration files under `drizzle/` are maintained and applied separately.
 
