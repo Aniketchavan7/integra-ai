@@ -222,7 +222,7 @@ npm run db:push
 
 With the application running through the repository's normal Next.js development workflow, open `/sign-up`, create a development account, and then use `/sign-in` with the same email and password. The views call Better Auth's email methods and redirect to `/` on success.
 
-Email/password-only local development works with all OAuth environment variables unset: no startup warnings are logged and the sign-in/sign-up UI hides the social login section automatically.
+Email/password-only local development works with all OAuth environment variables unset: no `[auth]` warnings are logged and the sign-in/sign-up UI hides the social login section automatically.
 
 ### 5. Optional GitHub OAuth
 
@@ -239,7 +239,7 @@ GITHUB_CLIENT_ID="YOUR_GITHUB_CLIENT_ID"
 GITHUB_CLIENT_SECRET="YOUR_GITHUB_CLIENT_SECRET"
 ```
 
-The GitHub button is optional; email/password does not depend on these variables. Both values must be set and non-empty after trimming; setting only one logs an `[auth]` startup warning and keeps GitHub OAuth disabled.
+The GitHub button is optional; email/password does not depend on these variables. Both values must be set and non-empty after trimming; setting only one logs an `[auth]` warning when `src/lib/auth.ts` loads and keeps GitHub OAuth disabled.
 
 ### 6. Optional Google OAuth
 
@@ -256,7 +256,7 @@ GOOGLE_CLIENT_ID="YOUR_GOOGLE_CLIENT_ID"
 GOOGLE_CLIENT_SECRET="YOUR_GOOGLE_CLIENT_SECRET"
 ```
 
-The Google button is optional; email/password does not depend on these variables. Both values must be set and non-empty after trimming; setting only one logs an `[auth]` startup warning and keeps Google OAuth disabled. If the local origin or port changes, update the provider callback URL and `BETTER_AUTH_URL` consistently.
+The Google button is optional; email/password does not depend on these variables. Both values must be set and non-empty after trimming; setting only one logs an `[auth]` warning when `src/lib/auth.ts` loads and keeps Google OAuth disabled. If the local origin or port changes, update the provider callback URL and `BETTER_AUTH_URL` consistently.
 
 ## Authentication flow diagram
 
