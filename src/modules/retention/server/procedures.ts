@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, count, desc, eq, inArray, or, sql } from "drizzle-orm";
 
 import { db } from "@/db";
 import {
@@ -27,6 +27,7 @@ import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 import {
   deletionRequestIdSchema,
+  exportComplianceReportSchema,
   exportRequestIdSchema,
   piiRedactionPreferenceSchema,
   requestDeletionSchema,
@@ -34,6 +35,14 @@ import {
   retentionPolicyUpsertSchema,
   setLegalHoldSchema,
 } from "../schemas";
+import {
+  type ComplianceAuditLogInput,
+  createComplianceReportExport,
+} from "./compliance-report";
+import {
+  GENERIC_COMPLIANCE_EXPORT_ERROR,
+  redactComplianceText,
+} from "../utils/compliance-redaction";
 import type { RetentionPolicyConfig } from "../types";
 import {
   cancelDeletionRequest,
@@ -727,4 +736,171 @@ export const retentionRouter = createTRPCRouter({
       }
     );
   }),
+
+  exportComplianceReport: protectedProcedure
+    .input(exportComplianceReportSchema)
+    .mutation(async ({ ctx, input }) => {
+      const userId = ctx.auth.user.id;
+      try {
+        const [
+          policy,
+          heldMeetings,
+          deletionCountRows,
+          exportCountRows,
+          auditTotalRows,
+          recentAuditRows,
+          holdSnapshotRows,
+        ] = await Promise.all([
+          getUserPolicyRow(userId),
+          db
+            .select({
+              id: meetings.id,
+              userId: meetings.userId,
+              name: meetings.name,
+              status: meetings.status,
+              legalHold: meetings.legalHold,
+              legalHoldReason: meetings.legalHoldReason,
+              transcriptPurgedAt: meetings.transcriptPurgedAt,
+              recordingPurgedAt: meetings.recordingPurgedAt,
+              redactedAt: meetings.redactedAt,
+              endedAt: meetings.endedAt,
+              createdAt: meetings.createdAt,
+            })
+            .from(meetings)
+            .where(
+              and(eq(meetings.userId, userId), eq(meetings.legalHold, true))
+            ),
+          db
+            .select({
+              status: meetingDeletionRequests.status,
+              count: count(),
+            })
+            .from(meetingDeletionRequests)
+            .where(eq(meetingDeletionRequests.userId, userId))
+            .groupBy(meetingDeletionRequests.status),
+          db
+            .select({
+              status: meetingExportRequests.status,
+              count: count(),
+            })
+            .from(meetingExportRequests)
+            .where(eq(meetingExportRequests.userId, userId))
+            .groupBy(meetingExportRequests.status),
+          db
+            .select({ total: count() })
+            .from(meetingDeletionAudit)
+            .where(eq(meetingDeletionAudit.userId, userId)),
+          db
+            .select({
+              id: meetingDeletionAudit.id,
+              userId: meetingDeletionAudit.userId,
+              actorId: meetingDeletionAudit.actorId,
+              meetingId: meetingDeletionAudit.meetingId,
+              targetMeetingId: meetingDeletionAudit.targetMeetingId,
+              targetMeetingName: meetingDeletionAudit.targetMeetingName,
+              deletionRequestId: meetingDeletionAudit.deletionRequestId,
+              exportRequestId: meetingDeletionAudit.exportRequestId,
+              action: meetingDeletionAudit.action,
+              status: meetingDeletionAudit.status,
+              details: meetingDeletionAudit.details,
+              createdAt: meetingDeletionAudit.createdAt,
+            })
+            .from(meetingDeletionAudit)
+            .where(eq(meetingDeletionAudit.userId, userId))
+            .orderBy(desc(meetingDeletionAudit.createdAt))
+            .limit(input.auditLimit),
+          db
+            .select({
+              id: meetingDeletionAudit.id,
+              userId: meetingDeletionAudit.userId,
+              actorId: meetingDeletionAudit.actorId,
+              meetingId: meetingDeletionAudit.meetingId,
+              targetMeetingId: meetingDeletionAudit.targetMeetingId,
+              targetMeetingName: meetingDeletionAudit.targetMeetingName,
+              deletionRequestId: meetingDeletionAudit.deletionRequestId,
+              exportRequestId: meetingDeletionAudit.exportRequestId,
+              action: meetingDeletionAudit.action,
+              status: meetingDeletionAudit.status,
+              details: meetingDeletionAudit.details,
+              createdAt: meetingDeletionAudit.createdAt,
+            })
+            .from(meetingDeletionAudit)
+            .where(
+              and(
+                eq(meetingDeletionAudit.userId, userId),
+                or(
+                  sql`left(${meetingDeletionAudit.action}, 10) = 'legal_hold'`,
+                  sql`${meetingDeletionAudit.details} ? 'legalHoldReason'`,
+                  sql`${meetingDeletionAudit.details} ? 'legalHold'`
+                )
+              )
+            )
+            .orderBy(desc(meetingDeletionAudit.createdAt)),
+        ]);
+
+        const toRequiredUserAudits = (
+          rows: typeof recentAuditRows
+        ): ComplianceAuditLogInput[] =>
+          rows.flatMap((row) =>
+            row.userId
+              ? [{ ...row, userId: row.userId }]
+              : []
+          );
+
+        const exported = createComplianceReportExport(
+          {
+            userId,
+            policy,
+            meetings: heldMeetings,
+            deletionStatusCounts: deletionCountRows.map((row) => ({
+              userId,
+              status: row.status,
+              count: Number(row.count),
+            })),
+            exportStatusCounts: exportCountRows.map((row) => ({
+              userId,
+              status: row.status,
+              count: Number(row.count),
+            })),
+            auditEventsTotal: Number(auditTotalRows[0]?.total ?? 0),
+            auditLogs: toRequiredUserAudits(recentAuditRows),
+            holdSnapshotAudits: toRequiredUserAudits(holdSnapshotRows),
+            auditLimit: input.auditLimit,
+          },
+          input.format
+        );
+
+        await db.insert(meetingDeletionAudit).values({
+          userId,
+          actorId: userId,
+          meetingId: null,
+          targetMeetingId: null,
+          targetMeetingName: null,
+          action: "compliance_report_exported",
+          status: "success",
+          details: {
+            format: input.format,
+            reportHash: exported.report.verification.reportHash,
+            heldMeetingsCount: exported.report.counts.heldMeetings,
+            auditEventsIncluded: exported.report.counts.auditEventsIncluded,
+          },
+        });
+
+        return exported;
+      } catch (error) {
+        if (error instanceof TRPCError) {
+          throw error;
+        }
+        console.error("Failed to export compliance report", {
+          userId,
+          error: redactComplianceText(
+            error instanceof Error ? error.message : String(error)
+          ),
+        });
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: GENERIC_COMPLIANCE_EXPORT_ERROR,
+        });
+      }
+    }),
 });

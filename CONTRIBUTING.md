@@ -857,12 +857,12 @@ npm run dev
 In another terminal, run:
 
 ```bash
-ngrok http 3000
+npm run dev:webhook
 ```
 
 Copy the `https://...` forwarding address shown by ngrok. It is the public base URL for your local application; use it as the host in the Stream endpoint below.
 
-The repository's `npm run dev:webhook` script starts ngrok on port `3000` using the static domain configured in `package.json`. The script only starts the ngrok tunnel; it does not start the Next.js application. Before using it, replace the configured domain with a static domain assigned to your own ngrok account. Alternatively, run `ngrok http 3000` directly to obtain a forwarding URL for the current tunnel session.
+The script starts only the tunnel. It forwards port `3000` and uses `NGROK_DOMAIN` from the shell, `.env.local`, or `.env`, in that order. If the value is missing or blank, it runs `ngrok http 3000`.
 
 ### Stream Dashboard configuration
 
@@ -904,7 +904,7 @@ All six events named in this guide are currently handled. Other event types have
 
 A regular free ngrok tunnel can use an ephemeral forwarding URL that changes when the tunnel is restarted. When it changes, update the Stream Dashboard webhook endpoint to the new HTTPS URL and `/api/webhook` path; the old URL no longer forwards to the current tunnel.
 
-The `dev:webhook` script in `package.json` uses ngrok's `--url` option for a static domain. This repository supports that configuration, but the configured domain must be assigned to your ngrok account. Replace the script's domain with your own static domain; do not rely on a domain configured for another developer. With a static domain, the destination can remain unchanged while the tunnel is restarted.
+For a stable URL, set `NGROK_DOMAIN=your-domain.ngrok-free.app` in `.env.local` using the hostname assigned to your ngrok account. Omit the scheme and path. Restart `npm run dev:webhook` after changing the value.
 
 ### Troubleshooting
 
@@ -961,13 +961,13 @@ npm run dev:webhook
 npx inngest-cli@latest dev
 ```
 
-`npm run dev:webhook` forwards port `3000` using the ngrok URL configured in the `dev:webhook` script in `package.json`. Configure your own ngrok URL there. The URL must match the host configured as the Stream webhook destination; use `https://<your-ngrok-host>/api/webhook` as the destination. Do not copy a URL from another developer's configuration.
+Use the HTTPS forwarding address printed by `npm run dev:webhook` and append `/api/webhook` for the Stream webhook destination.
 
 ### D. Startup order
 
 1. Copy `env.example` to `.env.local` and fill in the development values needed for your database, Stream Video, and OpenAI setup.
 2. Start the Next.js application with `npm run dev` (the webhook script forwards port `3000`).
-3. Start the ngrok tunnel with `npm run dev:webhook`, after configuring its URL in the script as described above.
+3. Start the ngrok tunnel with `npm run dev:webhook`.
 4. Configure or verify the Stream webhook destination is `https://<your-ngrok-host>/api/webhook` and uses the same ngrok host as the forwarding script.
 5. Start the Inngest development server with `npx inngest-cli@latest dev` so it can connect to the application's `/api/inngest` endpoint.
 6. Join and end a meeting, then allow Stream to deliver the separate transcription-ready event. Check the meeting for its transcript and, after processing completes, its summary.
@@ -983,7 +983,7 @@ npx inngest-cli@latest dev
 | Inngest event is not received | Verify the webhook accepted `call.transcription_ready`, saved the URL, and sent `meetings/processing`; check the Inngest development server and registered function. | `src/app/api/webhook/route.ts`; `src/app/api/inngest/route.ts`; Inngest development server |
 | Summary processing fails | Check transcript fetching and JSONL parsing, database access for speakers, and OpenAI configuration; inspect the `meetingsProcessing` run and application output. | `src/inngest/functions.ts`; Inngest development server; Next.js terminal |
 | Meeting remains in processing state | Confirm `call.transcription_ready` arrived and the `meetingsProcessing` function reached its `save-summary` step. There is no separate failure-status update in the current flow. | `src/app/api/webhook/route.ts`; `src/inngest/functions.ts`; meeting record |
-| Local webhook URL is incorrect | Ensure the URL configured in `dev:webhook` is the same ngrok host as the Stream webhook destination, with `/api/webhook` appended to the destination. | `package.json`; ngrok configuration; Stream webhook configuration |
+| Local webhook URL is incorrect | Check that the Stream destination matches the current HTTPS forwarding URL with `/api/webhook` appended. | `NGROK_DOMAIN`, ngrok configuration, Stream webhook configuration |
 | Stream credentials or webhook configuration are invalid | Check the local Stream API key and server secret, the configured webhook destination, and that requests include the required signature and API-key headers. The handler verifies the signature with the Stream SDK. | `env.example`; `src/lib/stream-video.ts`; `src/app/api/webhook/route.ts`; Stream configuration |
 
 ## Live AI Agent and OpenAI Realtime Architecture
@@ -1096,7 +1096,7 @@ To keep development usage low:
 
 1. Configure your own Stream development credentials and OpenAI API key in `.env.local`. Never commit this file.
 2. Start the application with `npm run dev`.
-3. Expose the local webhook using the repository's `npm run dev:webhook` command. Configure the ngrok static domain expected by the script in `package.json`.
+3. Expose the local webhook with `npm run dev:webhook`. For a static tunnel, set `NGROK_DOMAIN` in `.env.local` first.
 4. Configure the Stream development project's webhook endpoint to point to the exposed `/api/webhook` route and subscribe to the lifecycle events required by the application.
 5. Create or select a meeting with a valid associated agent and non-empty instructions.
 6. Join the meeting and inspect the application server output and Stream webhook delivery logs.

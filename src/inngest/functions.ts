@@ -1,13 +1,20 @@
-import { and, asc, eq, gt, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, ne } from "drizzle-orm";
 import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
+import {
+  buildMeetingSummaryEmail,
+  buildRiskAlertEmail,
+  buildUpcomingMeetingReminderEmail,
+  sendEmail,
+} from "@/lib/email";
 import { redactPiiText, redactPiiValue } from "@/lib/pii-redaction";
 import { openaiModels } from "@/lib/openai-models";
 import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
 import { db } from "@/db";
 import {
   agents,
+  emailNotificationPreferences,
   meetingDecisionItems,
   meetingRiskAlerts,
   meetingRisks,
@@ -18,6 +25,7 @@ import {
 } from "@/db/schema";
 import { inngest } from "@/inngest/client";
 import { toSummaryStepError } from "@/inngest/summary-step-error";
+import { getEmailNotificationPreferencesForUser } from "@/modules/notifications/server/procedures";
 import {
   dispatchRetentionPolicySweeps,
   executeDeletionRequest,
@@ -52,6 +60,7 @@ import {
   evaluatePostMeetingRiskAlert,
   extractAndStoreRisks,
   filterNewRisks,
+  persistPostMeetingRiskAlert,
   resolveRiskOwner,
 } from "@/modules/meetings/server/risk-detection";
 
@@ -250,6 +259,48 @@ export const meetingsProcessing = inngest.createFunction(
           idempotencyKey: `meeting.completed:${completedMeeting.id}:${event.id ?? "run"}`,
         });
       });
+
+      await step.run("send-summary-email-notification", async () => {
+        try {
+          const emailPrefs = await getEmailNotificationPreferencesForUser(
+            completedMeeting.userId
+          );
+          if (!emailPrefs.enabled || !emailPrefs.meetingSummariesEnabled) {
+            return { sent: false, reason: "opted_out" };
+          }
+
+          const [owner] = await db
+            .select({ id: user.id, name: user.name, email: user.email })
+            .from(user)
+            .where(eq(user.id, completedMeeting.userId));
+
+          if (!owner?.email) {
+            return { sent: false, reason: "missing_recipient" };
+          }
+
+          const emailSummary = meetingContext?.piiRedactionEnabled
+            ? redactPiiText(summaryText)
+            : summaryText;
+
+          const message = buildMeetingSummaryEmail({
+            to: owner.email,
+            userId: owner.id,
+            recipientName: owner.name || "there",
+            meetingId: completedMeeting.id,
+            meetingName: promptMeetingName || completedMeeting.name,
+            summary: emailSummary,
+          });
+
+          const result = await sendEmail(message);
+          return { sent: result.ok, provider: result.provider };
+        } catch (error) {
+          console.error("Failed to send meeting summary email", {
+            meetingId: completedMeeting.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return { sent: false, reason: "error" };
+        }
+      });
     }
 
     // Decision register extraction runs only after the markdown summary is
@@ -334,7 +385,7 @@ export const meetingsProcessing = inngest.createFunction(
 
     // Risk & blocker extraction and post-meeting alert evaluation also run
     // after the summary is saved and are fully failure-isolated (issue #221).
-    await step.run("extract-risks-and-alerts", async () => {
+    const riskResult = await step.run("extract-risks-and-alerts", async () => {
       if (!meetingContext) {
         return { stored: 0, alertCreated: false, failed: false };
       }
@@ -426,34 +477,110 @@ export const meetingsProcessing = inngest.createFunction(
               .where(eq(riskAlertPreferences.userId, meetingContext.userId));
 
             const preferences = prefRow ?? DEFAULT_RISK_ALERT_PREFERENCES;
+            const alertSourceRisks = preferences.digestOnly
+              ? await tx
+                  .select({
+                    id: meetingRisks.id,
+                    category: meetingRisks.category,
+                    severity: meetingRisks.severity,
+                    title: meetingRisks.title,
+                    confidence: meetingRisks.confidence,
+                    status: meetingRisks.status,
+                  })
+                  .from(meetingRisks)
+                  .where(
+                    and(
+                      eq(meetingRisks.meetingId, event.data.meetingId),
+                      eq(meetingRisks.userId, meetingContext.userId),
+                      eq(meetingRisks.status, "open")
+                    )
+                  )
+              : inserted;
+
             const alertPayload = evaluatePostMeetingRiskAlert(
-              inserted,
+              alertSourceRisks,
               preferences,
               promptMeetingName
             );
 
-            let alertCreated = false;
-            if (alertPayload) {
-              const insertedAlerts = await tx
-                .insert(meetingRiskAlerts)
-                .values({
-                  meetingId: event.data.meetingId,
-                  userId: meetingContext.userId,
-                  highestSeverity: alertPayload.highestSeverity,
-                  riskCount: alertPayload.riskCount,
-                  summary: alertPayload.summary,
-                  riskIds: alertPayload.riskIds,
-                  dedupKey: alertPayload.dedupKey,
-                })
-                .onConflictDoNothing({
-                  target: [
-                    meetingRiskAlerts.meetingId,
-                    meetingRiskAlerts.dedupKey,
-                  ],
-                })
-                .returning({ id: meetingRiskAlerts.id });
-              alertCreated = insertedAlerts.length > 0;
-            }
+            const { alertCreated } = await persistPostMeetingRiskAlert(
+              {
+                findLatestUnackedAlert: async () => {
+                  const [existingUnackedAlert] = await tx
+                    .select({
+                      id: meetingRiskAlerts.id,
+                      dedupKey: meetingRiskAlerts.dedupKey,
+                    })
+                    .from(meetingRiskAlerts)
+                    .where(
+                      and(
+                        eq(meetingRiskAlerts.meetingId, event.data.meetingId),
+                        eq(meetingRiskAlerts.userId, meetingContext.userId),
+                        isNull(meetingRiskAlerts.acknowledgedAt)
+                      )
+                    )
+                    .orderBy(desc(meetingRiskAlerts.createdAt))
+                    .limit(1);
+                  return existingUnackedAlert ?? null;
+                },
+                hasDedupKeyConflict: async (excludeAlertId, dedupKey) => {
+                  const [conflictingAlert] = await tx
+                    .select({ id: meetingRiskAlerts.id })
+                    .from(meetingRiskAlerts)
+                    .where(
+                      and(
+                        eq(meetingRiskAlerts.meetingId, event.data.meetingId),
+                        eq(meetingRiskAlerts.dedupKey, dedupKey),
+                        ne(meetingRiskAlerts.id, excludeAlertId)
+                      )
+                    )
+                    .limit(1);
+                  return Boolean(conflictingAlert);
+                },
+                updateUnackedAlert: async (alertId, payload) => {
+                  const updatedRows = await tx
+                    .update(meetingRiskAlerts)
+                    .set({
+                      highestSeverity: payload.highestSeverity,
+                      riskCount: payload.riskCount,
+                      summary: payload.summary,
+                      riskIds: payload.riskIds,
+                      dedupKey: payload.dedupKey,
+                      updatedAt: new Date(),
+                    })
+                    .where(
+                      and(
+                        eq(meetingRiskAlerts.id, alertId),
+                        isNull(meetingRiskAlerts.acknowledgedAt)
+                      )
+                    )
+                    .returning({ id: meetingRiskAlerts.id });
+                  return updatedRows.length > 0;
+                },
+                insertAlertIfAbsent: async (payload) => {
+                  const insertedAlerts = await tx
+                    .insert(meetingRiskAlerts)
+                    .values({
+                      meetingId: event.data.meetingId,
+                      userId: meetingContext.userId,
+                      highestSeverity: payload.highestSeverity,
+                      riskCount: payload.riskCount,
+                      summary: payload.summary,
+                      riskIds: payload.riskIds,
+                      dedupKey: payload.dedupKey,
+                    })
+                    .onConflictDoNothing({
+                      target: [
+                        meetingRiskAlerts.meetingId,
+                        meetingRiskAlerts.dedupKey,
+                      ],
+                    })
+                    .returning({ id: meetingRiskAlerts.id });
+                  return insertedAlerts.length > 0;
+                },
+              },
+              alertPayload
+            );
 
             return { storedCount: inserted.length, alertCreated };
           });
@@ -465,6 +592,72 @@ export const meetingsProcessing = inngest.createFunction(
         },
       });
     });
+
+    if (riskResult?.alertCreated && meetingContext) {
+      await step.run("send-risk-email-notification", async () => {
+        try {
+          const emailPrefs = await getEmailNotificationPreferencesForUser(
+            meetingContext.userId
+          );
+          if (!emailPrefs.enabled || !emailPrefs.riskAlertsEnabled) {
+            return { sent: false, reason: "opted_out" };
+          }
+
+          const [[owner], [riskPrefs], [latestAlert]] = await Promise.all([
+            db
+              .select({ id: user.id, name: user.name, email: user.email })
+              .from(user)
+              .where(eq(user.id, meetingContext.userId)),
+            db
+              .select({ digestOnly: riskAlertPreferences.digestOnly })
+              .from(riskAlertPreferences)
+              .where(eq(riskAlertPreferences.userId, meetingContext.userId)),
+            db
+              .select({
+                highestSeverity: meetingRiskAlerts.highestSeverity,
+                riskCount: meetingRiskAlerts.riskCount,
+                summary: meetingRiskAlerts.summary,
+              })
+              .from(meetingRiskAlerts)
+              .where(eq(meetingRiskAlerts.meetingId, event.data.meetingId))
+              .orderBy(desc(meetingRiskAlerts.createdAt))
+              .limit(1),
+          ]);
+
+          if (!owner?.email || !latestAlert) {
+            return { sent: false, reason: "missing_data" };
+          }
+
+          if (
+            latestAlert.highestSeverity !== "high" &&
+            latestAlert.highestSeverity !== "critical"
+          ) {
+            return { sent: false, reason: "below_email_severity_threshold" };
+          }
+
+          const message = buildRiskAlertEmail({
+            to: owner.email,
+            userId: owner.id,
+            recipientName: owner.name || "there",
+            meetingId: event.data.meetingId,
+            meetingName: promptMeetingName || meetingContext.name,
+            highestSeverity: latestAlert.highestSeverity,
+            riskCount: latestAlert.riskCount,
+            summary: latestAlert.summary,
+            digestOnly: Boolean(riskPrefs?.digestOnly || emailPrefs.digestOnly),
+          });
+
+          const result = await sendEmail(message);
+          return { sent: result.ok, provider: result.provider };
+        } catch (error) {
+          console.error("Failed to send risk alert email", {
+            meetingId: event.data.meetingId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return { sent: false, reason: "error" };
+        }
+      });
+    }
   }
 );
 
@@ -706,5 +899,102 @@ export const recoverStaleWebhooks = inngest.createFunction(
         console.error("Failed to recover stale webhook deliveries");
       },
     });
+  }
+);
+
+const UPCOMING_REMINDER_WINDOW_MS = 15 * 60 * 1000;
+
+export const upcomingMeetingReminders = inngest.createFunction(
+  {
+    id: "meetings/upcoming-reminders",
+    retries: 1,
+  },
+  { cron: "*/5 * * * *" },
+  async ({ step }) => {
+    const now = new Date();
+    const windowEnd = new Date(now.getTime() + UPCOMING_REMINDER_WINDOW_MS);
+
+    const dueMeetings = await step.run("load-upcoming-meetings", async () => {
+      return db
+        .select({
+          meetingId: meetings.id,
+          meetingName: meetings.name,
+          scheduledAt: meetings.scheduledAt,
+          userId: user.id,
+          userName: user.name,
+          userEmail: user.email,
+        })
+        .from(meetings)
+        .innerJoin(user, eq(user.id, meetings.userId))
+        .innerJoin(
+          emailNotificationPreferences,
+          eq(emailNotificationPreferences.userId, meetings.userId)
+        )
+        .where(
+          and(
+            eq(meetings.status, "upcoming"),
+            isNull(meetings.reminderSentAt),
+            gte(meetings.scheduledAt, now),
+            lte(meetings.scheduledAt, windowEnd),
+            eq(emailNotificationPreferences.enabled, true),
+            eq(emailNotificationPreferences.upcomingRemindersEnabled, true)
+          )
+        )
+        .limit(100);
+    });
+
+    let sentCount = 0;
+    for (const row of dueMeetings) {
+      if (!row.scheduledAt || !row.userEmail) continue;
+      const scheduledAt = new Date(row.scheduledAt);
+      if (Number.isNaN(scheduledAt.getTime())) continue;
+
+      const sent = await step.run(`send-reminder-${row.meetingId}`, async () => {
+        const currentPrefs = await getEmailNotificationPreferencesForUser(
+          row.userId
+        );
+        if (!currentPrefs.enabled || !currentPrefs.upcomingRemindersEnabled) {
+          return false;
+        }
+
+        const [claimed] = await db
+          .update(meetings)
+          .set({ reminderSentAt: new Date() })
+          .where(
+            and(
+              eq(meetings.id, row.meetingId),
+              eq(meetings.status, "upcoming"),
+              eq(meetings.scheduledAt, scheduledAt),
+              isNull(meetings.reminderSentAt)
+            )
+          )
+          .returning({ id: meetings.id });
+
+        if (!claimed) return false;
+
+        const message = buildUpcomingMeetingReminderEmail({
+          to: row.userEmail,
+          userId: row.userId,
+          recipientName: row.userName || "there",
+          meetingId: row.meetingId,
+          meetingName: row.meetingName,
+          scheduledAt,
+        });
+
+        const result = await sendEmail(message);
+        if (!result.ok) {
+          await db
+            .update(meetings)
+            .set({ reminderSentAt: null })
+            .where(eq(meetings.id, row.meetingId));
+          return false;
+        }
+        return true;
+      });
+
+      if (sent) sentCount += 1;
+    }
+
+    return { checked: dueMeetings.length, sentCount };
   }
 );

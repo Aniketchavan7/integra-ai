@@ -42,16 +42,23 @@ import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 import { MeetingStatus, StreamTranscriptItem } from "../types";
 import {
+  bulkCancelMeetingsSchema,
+  bulkDeleteMeetingsSchema,
   meetingsGetManySchema,
   meetingsInsertSchema,
   meetingsUpdateSchema,
 } from "../schemas";
+import { bulkCancelMeetings, bulkDeleteMeetings } from "./bulk-actions";
 import { streamChat } from "@/lib/stream-chat";
 import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-transcript";
 import { withRegularStreamRole } from "./stream-user";
 import { toTranscriptTRPCError } from "./transcript-trpc-error";
 import { inngest } from "@/inngest/client";
 import { SUMMARY_FAILURE_MESSAGE } from "../utils/summary-processing";
+import {
+  computeSpeakerAnalytics,
+  UNKNOWN_SPEAKER_ID,
+} from "../utils/speaker-analytics";
 import {
   buildDecisionItemUpdate,
   DECISION_ITEM_STATUSES,
@@ -74,6 +81,7 @@ import {
 import {
   buildRiskUpdate,
   DEFAULT_RISK_ALERT_PREFERENCES,
+  reconcileMeetingRiskAlerts,
   RISK_CATEGORIES,
   RISK_SEVERITIES,
   RISK_STATUSES,
@@ -93,6 +101,103 @@ const decisionItemSelection = {
     image: user.image,
   },
 };
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function reconcileAlertsAfterRiskChange(
+  tx: DbTransaction,
+  params: {
+    userId: string;
+    meetingId: string;
+    closedOrDeletedRiskIds?: readonly string[];
+  }
+) {
+  const [meeting] = await tx
+    .select({ name: meetings.name })
+    .from(meetings)
+    .where(
+      and(eq(meetings.id, params.meetingId), eq(meetings.userId, params.userId))
+    );
+
+  if (!meeting) {
+    return;
+  }
+
+  const [prefRow] = await tx
+    .select({ digestOnly: riskAlertPreferences.digestOnly })
+    .from(riskAlertPreferences)
+    .where(eq(riskAlertPreferences.userId, params.userId));
+
+  await reconcileMeetingRiskAlerts(
+    {
+      loadMeetingAlerts: async (userId, meetingId) =>
+        tx
+          .select({
+            id: meetingRiskAlerts.id,
+            userId: meetingRiskAlerts.userId,
+            meetingId: meetingRiskAlerts.meetingId,
+            highestSeverity: meetingRiskAlerts.highestSeverity,
+            riskCount: meetingRiskAlerts.riskCount,
+            summary: meetingRiskAlerts.summary,
+            riskIds: meetingRiskAlerts.riskIds,
+            acknowledgedAt: meetingRiskAlerts.acknowledgedAt,
+            dedupKey: meetingRiskAlerts.dedupKey,
+          })
+          .from(meetingRiskAlerts)
+          .where(
+            and(
+              eq(meetingRiskAlerts.userId, userId),
+              eq(meetingRiskAlerts.meetingId, meetingId)
+            )
+          )
+          .for("update"),
+      loadOpenMeetingRisks: async (userId, meetingId) =>
+        tx
+          .select({
+            id: meetingRisks.id,
+            category: meetingRisks.category,
+            severity: meetingRisks.severity,
+            title: meetingRisks.title,
+            confidence: meetingRisks.confidence,
+            status: meetingRisks.status,
+          })
+          .from(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.userId, userId),
+              eq(meetingRisks.meetingId, meetingId),
+              eq(meetingRisks.status, "open")
+            )
+          ),
+      updateAlert: async (update) => {
+        await tx
+          .update(meetingRiskAlerts)
+          .set({
+            riskIds: update.riskIds,
+            riskCount: update.riskCount,
+            highestSeverity: update.highestSeverity,
+            summary: update.summary,
+            acknowledgedAt: update.acknowledgedAt,
+            dedupKey: update.dedupKey,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(meetingRiskAlerts.id, update.id),
+              eq(meetingRiskAlerts.userId, params.userId)
+            )
+          );
+      },
+    },
+    {
+      userId: params.userId,
+      meetingId: params.meetingId,
+      meetingName: meeting.name,
+      closedOrDeletedRiskIds: params.closedOrDeletedRiskIds,
+      digestOnly: prefRow?.digestOnly,
+    }
+  );
+}
 
 const meetingRiskSelection = {
   ...getTableColumns(meetingRisks),
@@ -377,6 +482,183 @@ export const meetingsRouter = createTRPCRouter({
       });
 
       return transcriptWithSpeakers;
+    }),
+  getSpeakerAnalytics: protectedProcedure
+    .input(z.object({ id: z.string() }))
+    .query(async ({ input, ctx }) => {
+      const emptyAnalytics = {
+        totalTalkTimeMs: 0,
+        totalTurns: 0,
+        speakers: [] as Array<{
+          speakerId: string;
+          name: string;
+          image: string;
+          totalDurationMs: number;
+          turnCount: number;
+          longestMonologueMs: number;
+          percentage: number;
+        }>,
+      };
+
+      const reqContext = extractRequestContext(await headers());
+      const [row] = await db
+        .select({
+          meeting: meetings,
+          policy: meetingAccessPolicies,
+        })
+        .from(meetings)
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(eq(meetings.id, input.id));
+
+      const existingMeeting = row?.meeting ?? null;
+
+      if (!existingMeeting) {
+        await recordMediaAccessEvent({
+          meetingExists: false,
+          targetMeetingId: input.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "meeting_not_found",
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      if (existingMeeting.userId !== ctx.auth.user.id) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "forbidden",
+          policyVersion: row?.policy?.policyVersion ?? 1,
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      const evaluation = evaluateMediaAccess({
+        actorUserId: ctx.auth.user.id,
+        meeting: existingMeeting,
+        policy: row?.policy ?? null,
+        asset: "transcript",
+      });
+
+      if (!evaluation.allowed) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: evaluation.reason,
+          policyVersion: evaluation.policy?.policyVersion ?? null,
+          ...reqContext,
+        });
+        if (evaluation.reason === "asset_missing") {
+          return emptyAnalytics;
+        }
+        throw toMediaTRPCError(evaluation);
+      }
+
+      await recordMediaAccessEvent({
+        meetingExists: true,
+        targetMeetingId: existingMeeting.id,
+        actorUserId: ctx.auth.user.id,
+        assetType: "transcript",
+        action: "transcript_view",
+        outcome: "allowed",
+        policyVersion: evaluation.policy.policyVersion,
+        ...reqContext,
+      });
+
+      let transcript: StreamTranscriptItem[];
+      try {
+        transcript = parseTranscript(
+          await fetchTranscriptText(evaluation.providerUrl, {
+            timeoutMs: 10_000,
+          })
+        );
+      } catch (error) {
+        if (error instanceof TranscriptError && error.code === "EMPTY") {
+          return emptyAnalytics;
+        }
+        throw toTranscriptTRPCError(error);
+      }
+
+      const analytics = computeSpeakerAnalytics(transcript);
+      const speakerIds = analytics.speakers
+        .map((speaker) => speaker.speakerId)
+        .filter((speakerId) => speakerId !== UNKNOWN_SPEAKER_ID);
+
+      const speakerMap = new Map<string, { name: string; image: string }>();
+      if (speakerIds.length > 0) {
+        const [userSpeakers, agentSpeakers] = await Promise.all([
+          db
+            .select({
+              id: user.id,
+              name: user.name,
+              image: user.image,
+            })
+            .from(user)
+            .where(inArray(user.id, speakerIds)),
+          db
+            .select({
+              id: agents.id,
+              name: agents.name,
+            })
+            .from(agents)
+            .where(inArray(agents.id, speakerIds)),
+        ]);
+
+        for (const speaker of userSpeakers) {
+          speakerMap.set(speaker.id, {
+            name: speaker.name,
+            image:
+              speaker.image ??
+              generateAvatarUri({ seed: speaker.name, variant: "initials" }),
+          });
+        }
+
+        for (const speaker of agentSpeakers) {
+          speakerMap.set(speaker.id, {
+            name: speaker.name,
+            image: generateAvatarUri({
+              seed: speaker.name,
+              variant: "botttsNeutral",
+            }),
+          });
+        }
+      }
+
+      return {
+        totalTalkTimeMs: analytics.totalTalkTimeMs,
+        totalTurns: analytics.totalTurns,
+        speakers: analytics.speakers.map((speaker) => {
+          const resolved = speakerMap.get(speaker.speakerId);
+          return {
+            ...speaker,
+            name: resolved?.name ?? "Unknown",
+            image:
+              resolved?.image ??
+              generateAvatarUri({ seed: "Unknown", variant: "initials" }),
+          };
+        }),
+      };
     }),
   getDecisionItems: protectedProcedure
     .input(
@@ -696,24 +978,34 @@ export const meetingsRouter = createTRPCRouter({
       });
 
       try {
-        const [updatedRisk] = await db
-          .update(meetingRisks)
-          .set(fields)
-          .where(
-            and(
-              eq(meetingRisks.id, input.id),
-              eq(meetingRisks.userId, ctx.auth.user.id)
+        return await db.transaction(async (tx) => {
+          const [updatedRisk] = await tx
+            .update(meetingRisks)
+            .set(fields)
+            .where(
+              and(
+                eq(meetingRisks.id, input.id),
+                eq(meetingRisks.userId, ctx.auth.user.id)
+              )
             )
-          )
-          .returning();
+            .returning();
 
-        if (!updatedRisk) {
-          throw new TRPCError({
-            code: "NOT_FOUND",
-            message: "Risk finding not found",
+          if (!updatedRisk) {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Risk finding not found",
+            });
+          }
+
+          await reconcileAlertsAfterRiskChange(tx, {
+            userId: ctx.auth.user.id,
+            meetingId: updatedRisk.meetingId,
+            closedOrDeletedRiskIds:
+              updatedRisk.status !== "open" ? [updatedRisk.id] : [],
           });
-        }
-        return updatedRisk;
+
+          return updatedRisk;
+        });
       } catch (error) {
         if (isUniqueViolation(error)) {
           throw new TRPCError({
@@ -732,62 +1024,82 @@ export const meetingsRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      const [existingRisk] = await db
-        .select()
-        .from(meetingRisks)
-        .where(
-          and(
-            eq(meetingRisks.id, input.id),
-            eq(meetingRisks.userId, ctx.auth.user.id)
+      return db.transaction(async (tx) => {
+        const [existingRisk] = await tx
+          .select()
+          .from(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
+          );
+
+        if (!existingRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+
+        const [updatedRisk] = await tx
+          .update(meetingRisks)
+          .set(buildRiskUpdate(existingRisk, { status: input.status }))
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
           )
-        );
+          .returning();
 
-      if (!existingRisk) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Risk finding not found",
-        });
-      }
+        if (!updatedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
 
-      const [updatedRisk] = await db
-        .update(meetingRisks)
-        .set(buildRiskUpdate(existingRisk, { status: input.status }))
-        .where(
-          and(
-            eq(meetingRisks.id, input.id),
-            eq(meetingRisks.userId, ctx.auth.user.id)
-          )
-        )
-        .returning();
+        if (updatedRisk.status !== "open") {
+          await reconcileAlertsAfterRiskChange(tx, {
+            userId: ctx.auth.user.id,
+            meetingId: updatedRisk.meetingId,
+            closedOrDeletedRiskIds: [updatedRisk.id],
+          });
+        }
 
-      if (!updatedRisk) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Risk finding not found",
-        });
-      }
-      return updatedRisk;
+        return updatedRisk;
+      });
     }),
   removeRisk: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
-      const [removedRisk] = await db
-        .delete(meetingRisks)
-        .where(
-          and(
-            eq(meetingRisks.id, input.id),
-            eq(meetingRisks.userId, ctx.auth.user.id)
+      return db.transaction(async (tx) => {
+        const [removedRisk] = await tx
+          .delete(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
           )
-        )
-        .returning();
+          .returning();
 
-      if (!removedRisk) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Risk finding not found",
+        if (!removedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+
+        await reconcileAlertsAfterRiskChange(tx, {
+          userId: ctx.auth.user.id,
+          meetingId: removedRisk.meetingId,
+          closedOrDeletedRiskIds: [removedRisk.id],
         });
-      }
-      return removedRisk;
+
+        return removedRisk;
+      });
     }),
   getRiskAlertPreferences: protectedProcedure.query(async ({ ctx }) => {
     const [existing] = await db
@@ -1037,6 +1349,88 @@ export const meetingsRouter = createTRPCRouter({
 
       return redactMeetingMediaFields(meeting);
     }),
+  bulkCancel: protectedProcedure
+    .input(bulkCancelMeetingsSchema)
+    .mutation(async ({ ctx, input }) => {
+      return bulkCancelMeetings(
+        {
+          getMeetingsByIds: async (ids, userId) =>
+            db
+              .select({
+                id: meetings.id,
+                userId: meetings.userId,
+                name: meetings.name,
+                agentId: meetings.agentId,
+                status: meetings.status,
+              })
+              .from(meetings)
+              .where(
+                and(eq(meetings.userId, userId), inArray(meetings.id, [...ids]))
+              ),
+          cancelUpcomingMeeting: async (meetingId, userId) => {
+            const [cancelledMeeting] = await db
+              .update(meetings)
+              .set({ status: "cancelled" })
+              .where(
+                and(
+                  eq(meetings.id, meetingId),
+                  eq(meetings.userId, userId),
+                  eq(meetings.status, "upcoming")
+                )
+              )
+              .returning({
+                id: meetings.id,
+                userId: meetings.userId,
+                name: meetings.name,
+                agentId: meetings.agentId,
+                status: meetings.status,
+              });
+            return cancelledMeeting ?? null;
+          },
+          emitCancelledWebhook: async (meeting) => {
+            await emitMeetingWebhookEvent({
+              eventType: "meeting.cancelled",
+              meeting,
+              idempotencyKey: buildMeetingWebhookIdempotencyKey({
+                eventType: "meeting.cancelled",
+                meeting,
+              }),
+            });
+          },
+        },
+        {
+          userId: ctx.auth.user.id,
+          ids: input.ids,
+        }
+      );
+    }),
+  bulkDelete: protectedProcedure
+    .input(bulkDeleteMeetingsSchema)
+    .mutation(async ({ ctx, input }) => {
+      const deletionDeps = createDrizzleManualDeletionDeps();
+      return bulkDeleteMeetings(
+        {
+          requestDeletion: (deletionInput) =>
+            requestManualMeetingDeletion(deletionDeps, deletionInput),
+          emitDeletedWebhook: async (meeting) => {
+            await emitMeetingWebhookEvent({
+              eventType: "meeting.deleted",
+              meeting,
+              idempotencyKey: buildMeetingWebhookIdempotencyKey({
+                eventType: "meeting.deleted",
+                meeting,
+              }),
+            });
+          },
+        },
+        {
+          userId: ctx.auth.user.id,
+          ids: input.ids,
+          confirmPermanentDelete: input.confirmPermanentDelete,
+          reason: input.reason,
+        }
+      );
+    }),
   update: protectedProcedure
     .input(meetingsUpdateSchema)
     .mutation(async ({ ctx, input }) => {
@@ -1214,6 +1608,7 @@ export const meetingsRouter = createTRPCRouter({
               transcriptPurgedAt: sql`null::timestamp`.as("transcript_purged_at"),
               recordingPurgedAt: sql`null::timestamp`.as("recording_purged_at"),
               redactedAt: sql`null::timestamp`.as("redacted_at"),
+              reminderSentAt: sql`null::timestamp`.as("reminder_sent_at"),
             })
             .from(agents)
             .where(and(

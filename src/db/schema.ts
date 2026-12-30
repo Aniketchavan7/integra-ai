@@ -11,6 +11,7 @@ import {
   bigint,
   jsonb,
   index,
+  primaryKey,
   uniqueIndex,
   check,
 } from "drizzle-orm/pg-core";
@@ -72,6 +73,13 @@ export const verification = pgTable("verification", {
   updatedAt: timestamp("updated_at").$defaultFn(() => new Date()),
 });
 
+export const rateLimit = pgTable("rate_limit", {
+  id: text("id").primaryKey(),
+  key: text("key").notNull().unique(),
+  count: integer("count").notNull(),
+  lastRequest: bigint("last_request", { mode: "number" }).notNull(),
+});
+
 export const agents = pgTable("agents", {
   id: text("id")
     .primaryKey()
@@ -120,7 +128,22 @@ export const meetings = pgTable("meetings", {
   transcriptPurgedAt: timestamp("transcript_purged_at"),
   recordingPurgedAt: timestamp("recording_purged_at"),
   redactedAt: timestamp("redacted_at"),
+  reminderSentAt: timestamp("reminder_sent_at"),
 });
+
+// One reusable window per meeting and Stream sender, including after a restart.
+export const askAiRateLimits = pgTable(
+  "ask_ai_rate_limits",
+  {
+    meetingId: text("meeting_id").notNull().references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    windowStart: timestamp("window_start", { withTimezone: true }).notNull().defaultNow(),
+    requests: integer("requests").notNull().default(1),
+    allowedEventIds: text("allowed_event_ids").array().notNull().default(sql`ARRAY[]::text[]`),
+    noticeEventId: text("notice_event_id"),
+  },
+  (table) => [primaryKey({ columns: [table.meetingId, table.userId] })]
+);
 
 export const decisionItemType = pgEnum("decision_item_type", [
   "decision",
@@ -840,5 +863,32 @@ export const webhookDeliveries = pgTable(
       table.status,
       table.lockedAt
     ),
+  ]
+);
+
+export const emailNotificationPreferences = pgTable(
+  "email_notification_preferences",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    enabled: boolean("enabled").notNull().default(false),
+    meetingSummariesEnabled: boolean("meeting_summaries_enabled")
+      .notNull()
+      .default(true),
+    riskAlertsEnabled: boolean("risk_alerts_enabled").notNull().default(true),
+    upcomingRemindersEnabled: boolean("upcoming_reminders_enabled")
+      .notNull()
+      .default(true),
+    digestOnly: boolean("digest_only").notNull().default(false),
+    unsubscribedAt: timestamp("unsubscribed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("email_notification_preferences_user_idx").on(table.userId),
   ]
 );

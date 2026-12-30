@@ -16,9 +16,24 @@ export const AGENT_VOICES = [
 
 export const agentVoiceSchema = z.enum(AGENT_VOICES);
 
+export const AGENT_NAME_MAX_LENGTH = 100;
+export const AGENT_INSTRUCTIONS_MAX_LENGTH = 4_000;
+
 export const agentsInsertSchema = z.object({
-  name: z.string().trim().min(1, { message: "Name is required" }),
-  instructions: z.string().trim().min(1, { message: "Instructions are required" }),
+  name: z
+    .string()
+    .trim()
+    .min(1, { message: "Name is required" })
+    .max(AGENT_NAME_MAX_LENGTH, {
+      message: `Name must be ${AGENT_NAME_MAX_LENGTH.toLocaleString("en-US")} characters or fewer`,
+    }),
+  instructions: z
+    .string()
+    .trim()
+    .min(1, { message: "Instructions are required" })
+    .max(AGENT_INSTRUCTIONS_MAX_LENGTH, {
+      message: `Instructions must be ${AGENT_INSTRUCTIONS_MAX_LENGTH.toLocaleString("en-US")} characters or fewer`,
+    }),
   voice: agentVoiceSchema.default("alloy"),
 });
 

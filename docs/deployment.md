@@ -119,6 +119,12 @@ Replace the sample URL with the real Neon connection string locally; never commi
 
 The application uses Drizzle's Neon HTTP driver in `src/db/index.ts`, and `drizzle.config.ts` reads `DATABASE_URL` for the CLI. Do not run `npm run db:push` against a development URL when preparing production, or against production merely to test a local change.
 
+### Prepare the authentication rate limiter
+
+Create the `rate_limit` table before deploying the application with database-backed rate limiting. For SQL-based deployments, apply [0010_auth_rate_limit.sql](../drizzle/0010_auth_rate_limit.sql) after the earlier migrations. If `db:push` already created the table, skip that SQL file. Confirm the table has a unique `key` column and a bigint `last_request` column before routing traffic to the new version.
+
+Better Auth 1.2.8 reads the first IP in `X-Forwarded-For`. Verify that the trusted ingress replaces client-supplied values and that requests cannot reach the app directly. Check [Vercel’s forwarded header behavior](https://vercel.com/docs/headers/request-headers#x-forwarded-for) if another proxy sits in front of Vercel. In staging, confirm that two different client networks appear as distinct client IPs and that the sixth rapid sign-in attempt from one IP returns HTTP 429 without limiting the other.
+
 ## 5. Configure Better Auth and OAuth callbacks
 
 Better Auth is initialized in `src/lib/auth.ts` with GitHub and Google social providers and email/password authentication. Configure the production OAuth applications with the exact callback URLs below.

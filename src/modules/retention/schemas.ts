@@ -98,3 +98,10 @@ export const requestExportSchema = z.object({
 export const exportRequestIdSchema = z.object({
   id: z.string().trim().min(1, { message: "Export request ID is required" }),
 });
+
+export const COMPLIANCE_REPORT_FORMATS = ["json", "markdown"] as const;
+
+export const exportComplianceReportSchema = z.object({
+  format: z.enum(COMPLIANCE_REPORT_FORMATS).default("json"),
+  auditLimit: z.number().int().min(1).max(250).default(100),
+});

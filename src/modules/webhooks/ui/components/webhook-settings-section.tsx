@@ -5,7 +5,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CopyIcon,
+  DownloadIcon,
   KeyRoundIcon,
   Loader2Icon,
   PencilIcon,
@@ -15,6 +18,7 @@ import {
   ShieldAlertIcon,
   Trash2Icon,
   WebhookIcon,
+  XIcon,
 } from "lucide-react";
 
 import { useTRPC } from "@/trpc/client";
@@ -108,6 +112,61 @@ function getDeliveryStatusBadgeVariant(
   }
 }
 
+function escapeCsvCell(value: unknown): string {
+  const raw =
+    value === null || value === undefined
+      ? ""
+      : value instanceof Date
+        ? value.toISOString()
+        : String(value);
+  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
+const EXPORT_CSV_COLUMNS = [
+  "id",
+  "createdAt",
+  "status",
+  "eventType",
+  "eventId",
+  "resourceType",
+  "resourceId",
+  "subscriptionId",
+  "subscriptionName",
+  "subscriptionUrl",
+  "subscriptionActive",
+  "subscriptionDeleted",
+  "idempotencyKey",
+  "attemptCount",
+  "maxAttempts",
+  "responseStatus",
+  "requestDurationMs",
+  "lastAttemptAt",
+  "deliveredAt",
+  "nextRetryAt",
+  "errorMessage",
+] as const;
+
+function buildDeliveriesCsv(rows: ReadonlyArray<Record<string, unknown>>): string {
+  const header = EXPORT_CSV_COLUMNS.map((col) => escapeCsvCell(col)).join(",");
+  const lines = rows.map((row) =>
+    EXPORT_CSV_COLUMNS.map((col) => escapeCsvCell(row[col])).join(",")
+  );
+  return [header, ...lines].join("\r\n");
+}
+
+function downloadFile(content: string, mimeType: string, filename: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
 export const WebhookSettingsSection = () => {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
@@ -132,6 +191,54 @@ export const WebhookSettingsSection = () => {
     useState<string>("all");
   const [selectedStatusFilter, setSelectedStatusFilter] =
     useState<string>("all");
+  const [selectedEventTypeFilter, setSelectedEventTypeFilter] =
+    useState<string>("all");
+  const [fromDateFilter, setFromDateFilter] = useState<string>("");
+  const [toDateFilter, setToDateFilter] = useState<string>("");
+  const [cursorHistory, setCursorHistory] = useState<Array<string | undefined>>(
+    [undefined]
+  );
+  const [selectedFailedIds, setSelectedFailedIds] = useState<string[]>([]);
+  const [isExporting, setIsExporting] = useState<"json" | "csv" | null>(null);
+
+  const activeCursor = cursorHistory[cursorHistory.length - 1];
+  const deliveryFilters = {
+    subscriptionId:
+      selectedSubscriptionFilter === "all"
+        ? undefined
+        : selectedSubscriptionFilter,
+    status:
+      selectedStatusFilter === "all"
+        ? undefined
+        : (selectedStatusFilter as WebhookDeliveryStatus),
+    eventType:
+      selectedEventTypeFilter === "all"
+        ? undefined
+        : (selectedEventTypeFilter as WebhookEventType),
+    fromDate: fromDateFilter || undefined,
+    toDate: toDateFilter || undefined,
+  };
+
+  const resetPaginationAndSelection = () => {
+    setCursorHistory([undefined]);
+    setSelectedFailedIds([]);
+  };
+
+  const hasActiveFilters =
+    selectedSubscriptionFilter !== "all" ||
+    selectedStatusFilter !== "all" ||
+    selectedEventTypeFilter !== "all" ||
+    fromDateFilter !== "" ||
+    toDateFilter !== "";
+
+  const clearDeliveryFilters = () => {
+    setSelectedSubscriptionFilter("all");
+    setSelectedStatusFilter("all");
+    setSelectedEventTypeFilter("all");
+    setFromDateFilter("");
+    setToDateFilter("");
+    resetPaginationAndSelection();
+  };
 
   const subscriptionsQuery = useQuery(
     trpc.webhooks.listSubscriptions.queryOptions()
@@ -139,15 +246,9 @@ export const WebhookSettingsSection = () => {
 
   const deliveriesQuery = useQuery(
     trpc.webhooks.listDeliveries.queryOptions({
-      subscriptionId:
-        selectedSubscriptionFilter === "all"
-          ? undefined
-          : selectedSubscriptionFilter,
-      status:
-        selectedStatusFilter === "all"
-          ? undefined
-          : (selectedStatusFilter as WebhookDeliveryStatus),
-      limit: 50,
+      ...deliveryFilters,
+      cursor: activeCursor,
+      limit: 25,
     })
   );
 
@@ -256,6 +357,75 @@ export const WebhookSettingsSection = () => {
     })
   );
 
+  const bulkRetryMutation = useMutation(
+    trpc.webhooks.bulkRetryDeliveries.mutationOptions({
+      onSuccess: async (result) => {
+        setSelectedFailedIds([]);
+        if (result.retriedCount > 0 && result.skippedCount === 0) {
+          toast.success(
+            `Queued ${result.retriedCount} failed ${
+              result.retriedCount === 1 ? "delivery" : "deliveries"
+            } for retry.`
+          );
+        } else if (result.retriedCount > 0) {
+          toast.success(
+            `Queued ${result.retriedCount} for retry (${result.skippedCount} skipped).`
+          );
+        } else {
+          toast.error("No selected deliveries were eligible for retry.");
+        }
+        await invalidateWebhooks();
+      },
+      onError: (err) => {
+        toast.error(err.message || "Failed to retry selected deliveries.");
+      },
+    })
+  );
+
+  const handleExportDeliveries = async (format: "json" | "csv") => {
+    if (fromDateFilter && toDateFilter && fromDateFilter > toDateFilter) {
+      toast.error("Start date must be before or equal to end date.");
+      return;
+    }
+
+    setIsExporting(format);
+    try {
+      const rows = await queryClient.fetchQuery(
+        trpc.webhooks.exportDeliveries.queryOptions({
+          ...deliveryFilters,
+          limit: 500,
+        })
+      );
+
+      if (rows.length === 0) {
+        toast.error("No deliveries match the current filters to export.");
+        return;
+      }
+
+      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+      if (format === "json") {
+        downloadFile(
+          JSON.stringify(rows, null, 2),
+          "application/json;charset=utf-8",
+          `webhook-deliveries-${timestamp}.json`
+        );
+      } else {
+        downloadFile(
+          buildDeliveriesCsv(rows as unknown as Array<Record<string, unknown>>),
+          "text/csv;charset=utf-8",
+          `webhook-deliveries-${timestamp}.csv`
+        );
+      }
+      toast.success(`Exported ${rows.length} deliveries as ${format.toUpperCase()}.`);
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to export deliveries."
+      );
+    } finally {
+      setIsExporting(null);
+    }
+  };
+
   const openCreateDialog = () => {
     setFormState({
       name: "",
@@ -346,7 +516,33 @@ export const WebhookSettingsSection = () => {
 
   const isSaving = createMutation.isPending || updateMutation.isPending;
   const subscriptions = subscriptionsQuery.data ?? [];
-  const deliveries = deliveriesQuery.data ?? [];
+  const deliveries = deliveriesQuery.data?.items ?? [];
+  const nextCursor = deliveriesQuery.data?.nextCursor ?? null;
+  const hasPreviousPage = cursorHistory.length > 1;
+  const pageNumber = cursorHistory.length;
+
+  const selectableFailedDeliveries = deliveries.filter(
+    (d) =>
+      d.status === "failed" && !d.subscriptionDeleted && d.subscriptionActive
+  );
+  const allSelectableChecked =
+    selectableFailedDeliveries.length > 0 &&
+    selectableFailedDeliveries.every((d) => selectedFailedIds.includes(d.id));
+  const selectedEligibleIds = selectedFailedIds.filter((id) =>
+    selectableFailedDeliveries.some((d) => d.id === id)
+  );
+
+  const toggleSelectFailed = (id: string, checked: boolean) => {
+    setSelectedFailedIds((prev) =>
+      checked ? [...new Set([...prev, id])] : prev.filter((item) => item !== id)
+    );
+  };
+
+  const toggleSelectAllFailed = (checked: boolean) => {
+    setSelectedFailedIds(
+      checked ? selectableFailedDeliveries.map((d) => d.id) : []
+    );
+  };
 
   const meetingEvents = WEBHOOK_EVENT_CATALOG.filter(
     (item) => item.category === "meeting"
@@ -504,57 +700,211 @@ export const WebhookSettingsSection = () => {
               deliveries using the same idempotency key.
             </CardDescription>
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => deliveriesQuery.refetch()}
-            disabled={deliveriesQuery.isFetching}
-          >
-            <RefreshCwIcon
-              className={`size-4 ${
-                deliveriesQuery.isFetching ? "animate-spin" : ""
-              }`}
-            />
-            Refresh
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleExportDeliveries("csv")}
+              disabled={isExporting !== null}
+            >
+              {isExporting === "csv" ? (
+                <Loader2Icon className="size-4 animate-spin" />
+              ) : (
+                <DownloadIcon className="size-4" />
+              )}
+              CSV
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleExportDeliveries("json")}
+              disabled={isExporting !== null}
+            >
+              {isExporting === "json" ? (
+                <Loader2Icon className="size-4 animate-spin" />
+              ) : (
+                <DownloadIcon className="size-4" />
+              )}
+              JSON
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => deliveriesQuery.refetch()}
+              disabled={deliveriesQuery.isFetching}
+            >
+              <RefreshCwIcon
+                className={`size-4 ${
+                  deliveriesQuery.isFetching ? "animate-spin" : ""
+                }`}
+              />
+              Refresh
+            </Button>
+          </div>
         </CardHeader>
 
         <CardContent className="space-y-4">
-          <div className="flex flex-wrap gap-3">
-            <Select
-              value={selectedSubscriptionFilter}
-              onValueChange={setSelectedSubscriptionFilter}
-            >
-              <SelectTrigger className="w-56">
-                <SelectValue placeholder="Filter by endpoint" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All endpoints</SelectItem>
-                {subscriptions.map((sub) => (
-                  <SelectItem key={sub.id} value={sub.id}>
-                    {sub.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="space-y-1">
+              <Label className="text-xs text-muted-foreground">Endpoint</Label>
+              <Select
+                value={selectedSubscriptionFilter}
+                onValueChange={(value) => {
+                  setSelectedSubscriptionFilter(value);
+                  resetPaginationAndSelection();
+                }}
+              >
+                <SelectTrigger className="w-52">
+                  <SelectValue placeholder="Filter by endpoint" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All endpoints</SelectItem>
+                  {subscriptions.map((sub) => (
+                    <SelectItem key={sub.id} value={sub.id}>
+                      {sub.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
-            <Select
-              value={selectedStatusFilter}
-              onValueChange={setSelectedStatusFilter}
-            >
-              <SelectTrigger className="w-44">
-                <SelectValue placeholder="Filter by status" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All statuses</SelectItem>
-                {WEBHOOK_DELIVERY_STATUSES.map((status) => (
-                  <SelectItem key={status} value={status}>
-                    {status}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <div className="space-y-1">
+              <Label className="text-xs text-muted-foreground">Status</Label>
+              <Select
+                value={selectedStatusFilter}
+                onValueChange={(value) => {
+                  setSelectedStatusFilter(value);
+                  resetPaginationAndSelection();
+                }}
+              >
+                <SelectTrigger className="w-40">
+                  <SelectValue placeholder="Filter by status" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All statuses</SelectItem>
+                  {WEBHOOK_DELIVERY_STATUSES.map((status) => (
+                    <SelectItem key={status} value={status}>
+                      {status}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="text-xs text-muted-foreground">Event type</Label>
+              <Select
+                value={selectedEventTypeFilter}
+                onValueChange={(value) => {
+                  setSelectedEventTypeFilter(value);
+                  resetPaginationAndSelection();
+                }}
+              >
+                <SelectTrigger className="w-56">
+                  <SelectValue placeholder="Filter by event type" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All event types</SelectItem>
+                  {WEBHOOK_EVENT_TYPES.map((eventType) => (
+                    <SelectItem key={eventType} value={eventType}>
+                      {eventType}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <Label
+                htmlFor="delivery-from-date"
+                className="text-xs text-muted-foreground"
+              >
+                From
+              </Label>
+              <Input
+                id="delivery-from-date"
+                type="date"
+                value={fromDateFilter}
+                max={toDateFilter || undefined}
+                onChange={(e) => {
+                  setFromDateFilter(e.target.value);
+                  resetPaginationAndSelection();
+                }}
+                className="w-40"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <Label
+                htmlFor="delivery-to-date"
+                className="text-xs text-muted-foreground"
+              >
+                To
+              </Label>
+              <Input
+                id="delivery-to-date"
+                type="date"
+                value={toDateFilter}
+                min={fromDateFilter || undefined}
+                onChange={(e) => {
+                  setToDateFilter(e.target.value);
+                  resetPaginationAndSelection();
+                }}
+                className="w-40"
+              />
+            </div>
+
+            {hasActiveFilters && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={clearDeliveryFilters}
+                className="h-9"
+              >
+                <XIcon className="size-4" />
+                Clear
+              </Button>
+            )}
           </div>
+
+          {selectableFailedDeliveries.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-2">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="select-all-failed-deliveries"
+                  checked={allSelectableChecked}
+                  onCheckedChange={(checked) =>
+                    toggleSelectAllFailed(checked === true)
+                  }
+                />
+                <Label
+                  htmlFor="select-all-failed-deliveries"
+                  className="text-xs font-medium cursor-pointer"
+                >
+                  Select all failed on this page (
+                  {selectableFailedDeliveries.length})
+                </Label>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={
+                  selectedEligibleIds.length === 0 ||
+                  bulkRetryMutation.isPending
+                }
+                onClick={() =>
+                  bulkRetryMutation.mutate({ ids: selectedEligibleIds })
+                }
+              >
+                {bulkRetryMutation.isPending ? (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                ) : (
+                  <RotateCwIcon className="size-3.5" />
+                )}
+                Retry selected ({selectedEligibleIds.length})
+              </Button>
+            </div>
+          )}
 
           {deliveriesQuery.isPending ? (
             <div className="space-y-2">
@@ -577,6 +927,10 @@ export const WebhookSettingsSection = () => {
                     delivery.status === "cancelled") &&
                   !delivery.subscriptionDeleted &&
                   delivery.subscriptionActive;
+                const canBulkSelect =
+                  delivery.status === "failed" &&
+                  !delivery.subscriptionDeleted &&
+                  delivery.subscriptionActive;
 
                 return (
                   <div
@@ -585,6 +939,15 @@ export const WebhookSettingsSection = () => {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 flex-wrap">
+                        {canBulkSelect && (
+                          <Checkbox
+                            checked={selectedFailedIds.includes(delivery.id)}
+                            onCheckedChange={(checked) =>
+                              toggleSelectFailed(delivery.id, checked === true)
+                            }
+                            aria-label={`Select failed delivery ${delivery.id}`}
+                          />
+                        )}
                         <Badge
                           variant={getDeliveryStatusBadgeVariant(
                             delivery.status
@@ -617,7 +980,10 @@ export const WebhookSettingsSection = () => {
                             onClick={() =>
                               retryDeliveryMutation.mutate({ id: delivery.id })
                             }
-                            disabled={retryDeliveryMutation.isPending}
+                            disabled={
+                              retryDeliveryMutation.isPending ||
+                              bulkRetryMutation.isPending
+                            }
                           >
                             <RotateCwIcon className="size-3.5" />
                             Retry
@@ -659,6 +1025,46 @@ export const WebhookSettingsSection = () => {
                   </div>
                 );
               })}
+
+              {(hasPreviousPage || nextCursor !== null) && (
+                <div className="flex items-center justify-between pt-2 border-t">
+                  <span className="text-xs text-muted-foreground">
+                    Page {pageNumber}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!hasPreviousPage || deliveriesQuery.isFetching}
+                      onClick={() => {
+                        setCursorHistory((prev) =>
+                          prev.length > 1 ? prev.slice(0, -1) : prev
+                        );
+                        setSelectedFailedIds([]);
+                      }}
+                    >
+                      <ChevronLeftIcon className="size-4" />
+                      Previous
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={
+                        nextCursor === null || deliveriesQuery.isFetching
+                      }
+                      onClick={() => {
+                        if (nextCursor) {
+                          setCursorHistory((prev) => [...prev, nextCursor]);
+                          setSelectedFailedIds([]);
+                        }
+                      }}
+                    >
+                      Next
+                      <ChevronRightIcon className="size-4" />
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </CardContent>
