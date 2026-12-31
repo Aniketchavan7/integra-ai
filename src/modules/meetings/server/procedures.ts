@@ -1237,7 +1237,7 @@ export const meetingsRouter = createTRPCRouter({
                 eq(meetings.userId, userId)
               )
             );
-          return meeting?.status ?? null;
+          return meeting ? z.nativeEnum(MeetingStatus).parse(meeting.status) : null;
         },
         upsertStreamUser: async () => {
           await streamVideo.upsertUsers([
