@@ -64,6 +64,7 @@ import {
   persistPostMeetingRiskAlert,
   resolveRiskOwner,
 } from "@/modules/meetings/server/risk-detection";
+import { validateSummary } from "@/modules/meetings/utils/validate-summary";
 
 const SUMMARY_TRANSCRIPT_TIMEOUT_MS = 30_000;
 
@@ -212,7 +213,7 @@ export const meetingsProcessing = inngest.createFunction(
         JSON.stringify(promptTranscript)
     );
 
-    const summaryText = (output[0] as TextMessage).content as string;
+   const summaryText = validateSummary(output);
     const completedMeeting = await step.run("save-summary", async () => {
       const [updated] = await db
         .update(meetings)
