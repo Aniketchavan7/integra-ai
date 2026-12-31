@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, ne } from "drizzle-orm";
+import { nanoid } from "nanoid";
 import { NonRetriableError, RetryAfterError } from "inngest";
 import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
 
@@ -12,6 +13,8 @@ import { redactPiiText, redactPiiValue } from "@/lib/pii-redaction";
 import { openaiModels } from "@/lib/openai-models";
 import { SUMMARY_FAILURE_MESSAGE } from "@/modules/meetings/utils/summary-processing";
 import { db } from "@/db";
+import { streamVideo } from "@/lib/stream-video";
+import { generateAvatarUri } from "@/lib/avatar";
 import {
   agents,
   emailNotificationPreferences,
@@ -19,10 +22,13 @@ import {
   meetingRiskAlerts,
   meetingRisks,
   meetings,
+  meetingSeries,
   retentionPolicies,
   riskAlertPreferences,
   user,
 } from "@/db/schema";
+import { nextOccurrenceInTimeZone, occurrenceKey, type Recurrence } from "@/modules/meetings/utils/recurrence";
+import { provisionMeeting } from "@/modules/meetings/server/provision-meeting";
 import { inngest } from "@/inngest/client";
 import { toSummaryStepError } from "@/inngest/summary-step-error";
 import { getEmailNotificationPreferencesForUser } from "@/modules/notifications/server/procedures";
@@ -903,6 +909,42 @@ export const recoverStaleWebhooks = inngest.createFunction(
 );
 
 const UPCOMING_REMINDER_WINDOW_MS = 15 * 60 * 1000;
+
+export const recurringMeetingInstanceGenerator = inngest.createFunction(
+  { id: "meetings/recurring-instance-generator", retries: 3 },
+  { cron: "*/5 * * * *" },
+  async ({ step }) => {
+    let generated = 0;
+    let lastSeriesId: string | undefined;
+    do {
+      const series = await step.run(`load-active-series-${lastSeriesId ?? "first"}`, () =>
+        db.select().from(meetingSeries).where(
+          lastSeriesId
+            ? and(eq(meetingSeries.status, "active"), gt(meetingSeries.id, lastSeriesId))
+            : eq(meetingSeries.status, "active")
+        ).orderBy(asc(meetingSeries.id)).limit(100)
+      );
+      for (const item of series) {
+      const through = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      const seriesEnd = item.endsAt ? new Date(item.endsAt) : null;
+      const end = seriesEnd && seriesEnd < through ? seriesEnd : through;
+      let cursor = new Date(item.startsAt);
+      const occurrences = [] as Array<{ scheduledAt: Date; occurrenceKey: string }>;
+      while (cursor <= end && occurrences.length < 366) {
+        occurrences.push({ scheduledAt: new Date(cursor), occurrenceKey: occurrenceKey(cursor) });
+        cursor = nextOccurrenceInTimeZone(cursor, item.recurrence as Recurrence, item.timezone, item.recurrenceDay ?? undefined);
+      }
+      for (const occurrence of occurrences) {
+        await provisionMeeting({ id: `${item.id}:${occurrence.occurrenceKey}`, userId: item.userId, agentId: item.agentId!, name: item.name, agenda: item.agenda, scheduledAt: occurrence.scheduledAt, seriesId: item.id, occurrenceKey: occurrence.occurrenceKey, originalOccurrenceKey: occurrence.occurrenceKey });
+        generated += 1;
+      }
+      }
+      lastSeriesId = series.at(-1)?.id;
+      if (series.length < 100) break;
+    } while (lastSeriesId);
+    return { generated };
+  }
+);
 
 export const upcomingMeetingReminders = inngest.createFunction(
   {

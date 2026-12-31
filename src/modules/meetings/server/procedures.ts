@@ -28,6 +28,7 @@ import {
   meetingRiskAlerts,
   meetingRisks,
   meetings,
+  meetingSeries,
   riskAlertPreferences,
   user,
 } from "@/db/schema";
@@ -48,6 +49,8 @@ import {
   meetingsInsertSchema,
   meetingsUpdateSchema,
 } from "../schemas";
+import { isValidIanaTimezone, nextOccurrenceInTimeZone, occurrenceKey, type Recurrence } from "../utils/recurrence";
+import { provisionMeeting, retireMeetingCall } from "./provision-meeting";
 import { bulkCancelMeetings, bulkDeleteMeetings } from "./bulk-actions";
 import { streamChat } from "@/lib/stream-chat";
 import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-transcript";
@@ -216,6 +219,68 @@ const isUniqueViolation = (error: unknown) =>
   (error as { code?: unknown }).code === "23505";
 
 export const meetingsRouter = createTRPCRouter({
+  createSeries: protectedProcedure
+    .input(meetingsInsertSchema.extend({ timezone: z.string().min(1).max(100), recurrence: z.enum(["daily", "weekly", "biweekly", "monthly"]), recurrenceEndsAt: z.string().datetime({ offset: true }).nullable().optional() }))
+    .mutation(async ({ ctx, input }) => {
+      const [agent] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.userId, ctx.auth.user.id)));
+      if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+      if (!isValidIanaTimezone(input.timezone)) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid IANA timezone" });
+      if (!input.scheduledAt) throw new TRPCError({ code: "BAD_REQUEST", message: "A recurring meeting needs a start time" });
+      if (input.recurrenceEndsAt && new Date(input.recurrenceEndsAt) < new Date(input.scheduledAt)) throw new TRPCError({ code: "BAD_REQUEST", message: "Series end must be after its start" });
+      const localParts = new Intl.DateTimeFormat("en-US", { timeZone: input.timezone, day: "numeric" }).formatToParts(new Date(input.scheduledAt));
+      const recurrenceDay = Number(localParts.find((part) => part.type === "day")?.value);
+      const [series] = await db.insert(meetingSeries).values({ userId: ctx.auth.user.id, agentId: input.agentId, name: input.name, agenda: input.agenda ?? null, recurrence: input.recurrence, recurrenceDay, startsAt: new Date(input.scheduledAt), timezone: input.timezone, endsAt: input.recurrenceEndsAt ? new Date(input.recurrenceEndsAt) : null }).returning();
+      const initialKey = new Date(input.scheduledAt).toISOString();
+      await provisionMeeting({ id: `${series.id}:${initialKey}`, userId: ctx.auth.user.id, agentId: input.agentId, name: input.name, agenda: input.agenda, scheduledAt: new Date(input.scheduledAt), seriesId: series.id, occurrenceKey: initialKey, originalOccurrenceKey: initialKey });
+      return series;
+    }),
+  getSeries: protectedProcedure.input(z.object({ id: z.string().min(1) })).query(async ({ ctx, input }) => {
+    const [series] = await db.select().from(meetingSeries).where(and(eq(meetingSeries.id, input.id), eq(meetingSeries.userId, ctx.auth.user.id)));
+    if (!series) throw new TRPCError({ code: "NOT_FOUND", message: "Meeting series not found" });
+    const occurrences = await db.select().from(meetings).where(and(eq(meetings.seriesId, input.id), eq(meetings.userId, ctx.auth.user.id))).orderBy(asc(meetings.scheduledAt));
+    return { series, occurrences };
+  }),
+  cancelSeriesFuture: protectedProcedure.input(z.object({ id: z.string().min(1), from: z.string().datetime({ offset: true }) })).mutation(async ({ ctx, input }) => {
+    const cutoff = new Date(input.from);
+    const [series] = await db.update(meetingSeries).set({ endsAt: cutoff, updatedAt: new Date() }).where(and(eq(meetingSeries.id, input.id), eq(meetingSeries.userId, ctx.auth.user.id), eq(meetingSeries.status, "active"))).returning();
+    if (!series) throw new TRPCError({ code: "NOT_FOUND", message: "Meeting series not found" });
+    const future = await db.select({ id: meetings.id }).from(meetings).where(and(eq(meetings.seriesId, input.id), eq(meetings.userId, ctx.auth.user.id), gte(meetings.scheduledAt, cutoff), eq(meetings.status, "upcoming"), eq(meetings.occurrenceModified, false), eq(meetings.streamProvisioned, true)));
+    for (const meeting of future) await retireMeetingCall(meeting.id);
+    await db.update(meetings).set({ status: "cancelled", occurrenceModified: true, updatedAt: new Date() }).where(and(eq(meetings.seriesId, input.id), eq(meetings.userId, ctx.auth.user.id), gte(meetings.scheduledAt, cutoff), eq(meetings.status, "upcoming"), eq(meetings.occurrenceModified, false)));
+    return series;
+  }),
+  updateSeriesFuture: protectedProcedure.input(z.object({ id: z.string().min(1), from: z.string().datetime({ offset: true }), name: z.string().trim().min(1).max(200).optional(), agenda: z.string().trim().max(4000).nullable().optional(), recurrence: z.enum(["daily", "weekly", "biweekly", "monthly"]).optional(), timezone: z.string().min(1).max(100).optional(), endsAt: z.string().datetime({ offset: true }).nullable().optional() })).mutation(async ({ ctx, input }) => {
+    const cutoff = new Date(input.from);
+    const future = await db.select({ id: meetings.id }).from(meetings).where(and(eq(meetings.seriesId, input.id), eq(meetings.userId, ctx.auth.user.id), gte(meetings.scheduledAt, cutoff), eq(meetings.status, "upcoming"), eq(meetings.occurrenceModified, false), eq(meetings.streamProvisioned, true)));
+    for (const meeting of future) await retireMeetingCall(meeting.id);
+    return db.transaction(async (tx) => {
+      const [current] = await tx.select().from(meetingSeries).where(and(eq(meetingSeries.id, input.id), eq(meetingSeries.userId, ctx.auth.user.id), eq(meetingSeries.status, "active")));
+      if (!current) throw new TRPCError({ code: "NOT_FOUND", message: "Active meeting series not found" });
+      if (Number.isNaN(cutoff.getTime())) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid future-series cutoff" });
+      if (input.timezone && !isValidIanaTimezone(input.timezone)) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid IANA timezone" });
+      if (input.endsAt && new Date(input.endsAt) < cutoff) throw new TRPCError({ code: "BAD_REQUEST", message: "Series end must be after the edit cutoff" });
+      const [series] = await tx.update(meetingSeries).set({ name: input.name ?? current.name, agenda: input.agenda === undefined ? current.agenda : input.agenda, recurrence: input.recurrence ?? current.recurrence, timezone: input.timezone ?? current.timezone, endsAt: input.endsAt === undefined ? current.endsAt : input.endsAt ? new Date(input.endsAt) : null, updatedAt: new Date() }).where(eq(meetingSeries.id, input.id)).returning();
+      await tx.delete(meetings).where(and(eq(meetings.seriesId, input.id), eq(meetings.userId, ctx.auth.user.id), gte(meetings.scheduledAt, cutoff), eq(meetings.status, "upcoming"), eq(meetings.occurrenceModified, false)));
+      const end = series.endsAt && new Date(series.endsAt) < new Date(Date.now() + 30 * 86400000) ? new Date(series.endsAt) : new Date(Date.now() + 30 * 86400000);
+      const rows = []; let cursor = new Date(series.startsAt);
+      while (cursor < cutoff) cursor = nextOccurrenceInTimeZone(cursor, series.recurrence as Recurrence, series.timezone, series.recurrenceDay ?? undefined);
+      while (cursor <= end && rows.length < 366) { const key = occurrenceKey(cursor); rows.push({ id: nanoid(), name: series.name, agenda: series.agenda, userId: series.userId, agentId: series.agentId, scheduledAt: new Date(cursor), seriesId: series.id, occurrenceKey: key, originalOccurrenceKey: key, occurrenceModified: false }); cursor = nextOccurrenceInTimeZone(cursor, series.recurrence as Recurrence, series.timezone, series.recurrenceDay ?? undefined); }
+      if (rows.length) await tx.insert(meetings).values(rows).onConflictDoNothing({ target: [meetings.seriesId, meetings.occurrenceKey] });
+      return series;
+    });
+  }),
+  cancelOccurrence: protectedProcedure.input(z.object({ id: z.string().min(1) })).mutation(async ({ ctx, input }) => {
+    const [meeting] = await db.update(meetings).set({ status: "cancelled", occurrenceModified: true, updatedAt: new Date() }).where(and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id), eq(meetings.status, "upcoming"))).returning();
+    if (!meeting) throw new TRPCError({ code: "NOT_FOUND", message: "Upcoming occurrence not found" });
+    return meeting;
+  }),
+  updateOccurrence: protectedProcedure.input(meetingsUpdateSchema).mutation(async ({ ctx, input }) => {
+    const [agent] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.userId, ctx.auth.user.id)));
+    if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+    const [meeting] = await db.update(meetings).set({ name: input.name, agenda: input.agenda ?? null, agentId: input.agentId, scheduledAt: input.scheduledAt ? new Date(input.scheduledAt) : null, occurrenceModified: true, updatedAt: new Date() }).where(and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id), eq(meetings.status, "upcoming"))).returning();
+    if (!meeting) throw new TRPCError({ code: "NOT_FOUND", message: "Upcoming occurrence not found" });
+    return meeting;
+  }),
   retrySummaryProcessing: protectedProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
@@ -1526,119 +1591,9 @@ export const meetingsRouter = createTRPCRouter({
   create: protectedProcedure
     .input(meetingsInsertSchema)
     .mutation(async ({ input, ctx }) => {
-      const [existingAgent] = await db
-        .select({ id: agents.id, name: agents.name })
-        .from(agents)
-        .where(
-          and(
-            eq(agents.id, input.agentId),
-            eq(agents.userId, ctx.auth.user.id)
-          )
-        );
-
-      if (!existingAgent) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Agent not found",
-        });
-      }
-
       const meetingId = nanoid();
-      const call = streamVideo.video.call("default", meetingId);
-      await call.create({
-        data: {
-          created_by_id: ctx.auth.user.id,
-          custom: {
-            meetingId,
-            meetingName: input.name,
-          },
-          settings_override: {
-            transcription: {
-              language: "en",
-              mode: "auto-on",
-              closed_caption_mode: "auto-on",
-            },
-            recording: {
-              mode: "auto-on",
-              quality: "1080p",
-            },
-          },
-        },
-      });
-
-      // Only publish the meeting after Stream has both the call and its agent.
-      try {
-        await streamVideo.upsertUsers([
-          {
-            id: existingAgent.id,
-            name: existingAgent.name,
-            role: "user",
-            image: generateAvatarUri({
-              seed: existingAgent.name,
-              variant: "botttsNeutral",
-            }),
-          },
-        ]);
-
-        // Recheck ownership atomically after the network calls. Drizzle requires
-        // insert-select fields to match the table's complete column order.
-        const [createdMeeting] = await db
-          .insert(meetings)
-          .select(
-            db.select({
-              id: sql<string>`${meetingId}::text`.as("id"),
-              name: sql<string>`${input.name}::text`.as("name"),
-              agenda: sql<string | null>`${input.agenda || null}::text`.as("agenda"),
-              userId: agents.userId,
-              agentId: agents.id,
-              status: sql`'upcoming'::meeting_status`.as("status"),
-              scheduledAt: sql<Date | null>`${input.scheduledAt ?? null}::timestamptz`.as(
-                "scheduled_at"
-              ),
-              startedAt: sql`null::timestamp`.as("started_at"),
-              endedAt: sql`null::timestamp`.as("ended_at"),
-              transcriptUrl: sql`null::text`.as("transcript_url"),
-              recordingUrl: sql`null::text`.as("recording_url"),
-              summary: sql`null::text`.as("summary"),
-              createdAt: sql`now()`.as("created_at"),
-              updatedAt: sql`now()`.as("updated_at"),
-              legalHold: sql`false`.as("legal_hold"),
-              legalHoldReason: sql`null::text`.as("legal_hold_reason"),
-              legalHoldSetAt: sql`null::timestamp`.as("legal_hold_set_at"),
-              transcriptPurgedAt: sql`null::timestamp`.as("transcript_purged_at"),
-              recordingPurgedAt: sql`null::timestamp`.as("recording_purged_at"),
-              redactedAt: sql`null::timestamp`.as("redacted_at"),
-              reminderSentAt: sql`null::timestamp`.as("reminder_sent_at"),
-            })
-            .from(agents)
-            .where(and(
-              eq(agents.id, input.agentId),
-              eq(agents.userId, ctx.auth.user.id)
-            ))
-          )
-          .returning();
-
-        if (!createdMeeting) {
-          throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
-        }
-        await emitMeetingWebhookEvent({
-          eventType: "meeting.created",
-          meeting: createdMeeting,
-          idempotencyKey: buildMeetingWebhookIdempotencyKey({
-            eventType: "meeting.created",
-            meeting: createdMeeting,
-          }),
-        });
-
-        return redactMeetingMediaFields(createdMeeting);
-      } catch (error) {
-        try {
-          await call.delete();
-        } catch (cleanupError) {
-          console.error("Failed to clean up Stream call", { meetingId, cleanupError });
-        }
-        throw error;
-      }
+      const createdMeeting = await provisionMeeting({ id: meetingId, userId: ctx.auth.user.id, agentId: input.agentId, name: input.name, agenda: input.agenda, scheduledAt: input.scheduledAt ? new Date(input.scheduledAt) : null });
+      return redactMeetingMediaFields(createdMeeting);
     }),
   requestMediaAccess: protectedProcedure
     .input(
