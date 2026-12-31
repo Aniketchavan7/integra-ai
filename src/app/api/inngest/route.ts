@@ -9,6 +9,7 @@ import {
   meetingsRetentionUserSweep,
   recoverStaleWebhooks,
   upcomingMeetingReminders,
+  recurringMeetingInstanceGenerator,
 } from "@/inngest/functions";
 
 export const { GET, POST, PUT } = serve({
@@ -22,5 +23,6 @@ export const { GET, POST, PUT } = serve({
     recoverStaleWebhooks,
     upcomingMeetingReminders,
     failStuckProcessingMeetings,
+    recurringMeetingInstanceGenerator,
   ],
 });
