@@ -98,15 +98,13 @@ export const AgentIdView = ({ agentId }: Props) => {
     trpc.agents.restoreVersion.mutationOptions({
       onSuccess: async () => {
         await Promise.all([
-          queryClient.invalidateQueries(trpc.agents.getOne.queryOptions({
-            id: agentId,
-            page: meetingPage,
-            pageSize: 10,
-            search: meetingSearch || undefined,
-            status: meetingStatus,
-          })),
+          queryClient.invalidateQueries(
+            trpc.agents.getOne.queryOptions({ id: agentId })
+          ),
           queryClient.invalidateQueries(trpc.agents.getMany.pathFilter()),
-          queryClient.invalidateQueries(trpc.agents.listVersions.queryOptions({ agentId })),
+          queryClient.invalidateQueries(
+            trpc.agents.listVersions.queryOptions({ agentId })
+          ),
         ]);
         toast.success("Agent restored");
       },

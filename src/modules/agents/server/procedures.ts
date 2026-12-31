@@ -84,14 +84,37 @@ export const agentsRouter = createTRPCRouter({
             .orderBy(desc(agentPromptVersions.versionNumber))
             .limit(1);
 
-          await tx.insert(agentPromptVersions).values({
-            agentId: input.id,
-            userId: ctx.auth.user.id,
-            versionNumber: getNextAgentVersionNumber(latestVersion?.versionNumber),
-            name: updatedAgent.name,
-            instructions: updatedAgent.instructions,
-            voice: updatedAgent.voice,
-          });
+          if (!latestVersion) {
+            await tx.insert(agentPromptVersions).values([
+              {
+                agentId: input.id,
+                userId: ctx.auth.user.id,
+                versionNumber: 1,
+                name: existingAgent.name,
+                instructions: existingAgent.instructions,
+                voice: existingAgent.voice,
+              },
+              {
+                agentId: input.id,
+                userId: ctx.auth.user.id,
+                versionNumber: 2,
+                name: updatedAgent.name,
+                instructions: updatedAgent.instructions,
+                voice: updatedAgent.voice,
+              },
+            ]);
+          } else {
+            await tx.insert(agentPromptVersions).values({
+              agentId: input.id,
+              userId: ctx.auth.user.id,
+              versionNumber: getNextAgentVersionNumber(
+                latestVersion.versionNumber
+              ),
+              name: updatedAgent.name,
+              instructions: updatedAgent.instructions,
+              voice: updatedAgent.voice,
+            });
+          }
         }
 
         return updatedAgent;
