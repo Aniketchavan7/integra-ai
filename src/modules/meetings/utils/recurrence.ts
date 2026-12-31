@@ -3,12 +3,12 @@ export type Recurrence = "daily" | "weekly" | "biweekly" | "monthly";
 export const isValidIanaTimezone = (timezone: string): boolean => {
   try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format(); return true; } catch { return false; }
 };
-export const nextOccurrence = (date: Date, recurrence: Recurrence, monthlyDay = date.getDate()): Date => {
+export const nextOccurrence = (date: Date, recurrence: Recurrence, monthlyDay = date.getUTCDate()): Date => {
   if (recurrence === "daily") return addDays(date, 1);
   if (recurrence === "weekly") return addWeeks(date, 1);
   if (recurrence === "biweekly") return addWeeks(date, 2);
   const next = addMonths(date, 1);
-  next.setDate(Math.min(monthlyDay, new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate()));
+  next.setUTCDate(Math.min(monthlyDay, new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 0)).getUTCDate()));
   return next;
 };
 export const occurrenceKey = (date: Date): string => date.toISOString();

@@ -17,7 +17,6 @@ ALTER TABLE meetings ADD COLUMN IF NOT EXISTS provisioning_status meeting_provis
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS database_provisioned boolean NOT NULL DEFAULT true;
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS stream_provisioned boolean NOT NULL DEFAULT false;
 ALTER TABLE meetings ADD COLUMN IF NOT EXISTS webhook_provisioned boolean NOT NULL DEFAULT false;
-ALTER TABLE meeting_series ADD COLUMN IF NOT EXISTS recurrence_day integer;
 DO $$ BEGIN
   ALTER TABLE meeting_series ADD CONSTRAINT meeting_series_recurrence_day_chk CHECK (recurrence_day IS NULL OR recurrence_day BETWEEN 1 AND 31);
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;

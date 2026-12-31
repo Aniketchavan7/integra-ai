@@ -2,6 +2,7 @@ import { serve } from "inngest/next";
 import { inngest } from "@/inngest/client";
 import {
   deliverWebhook,
+  failStuckProcessingMeetings,
   meetingsDeletionProcessor,
   meetingsProcessing,
   meetingsRetentionSweep,
@@ -21,6 +22,7 @@ export const { GET, POST, PUT } = serve({
     deliverWebhook,
     recoverStaleWebhooks,
     upcomingMeetingReminders,
+    failStuckProcessingMeetings,
     recurringMeetingInstanceGenerator,
   ],
 });
