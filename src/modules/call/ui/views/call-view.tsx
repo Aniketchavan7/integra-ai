@@ -18,7 +18,7 @@ export const CallView = ({ meetingId }: Props) => {
     trpc.meetings.getOne.queryOptions({ id: meetingId }, { refetchOnMount: "always", refetchOnWindowFocus: "always", staleTime: 0 })
   );
 
-  if (isFetching || !isFetchedAfterMount || !data || isError) {
+  if (isPending || !data || isError) {
     return (
       <main className="flex min-h-dvh items-center justify-center bg-zinc-950 p-4 text-white">
         <section role="status">
