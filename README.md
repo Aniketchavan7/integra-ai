@@ -314,6 +314,7 @@ npm run dev
 - **Live-agent details:** [Live AI Agent and OpenAI Realtime Architecture](CONTRIBUTING.md#live-ai-agent-and-openai-realtime-architecture).
 - **tRPC API Reference:** [tRPC API Reference](docs/trpc-api-reference.md).
 - **Outbound Webhooks:** [Outbound Webhook Subscriptions, Payloads, and Signature Verification](docs/outbound-webhooks.md) — subscription setup, lifecycle event payloads, delivery headers, HMAC-SHA256 verification, retries, and security.
+- **Bulk Actions & Speaker Analytics:** [Bulk Meeting Actions and Speaker Talk-Time Analytics](docs/bulk-actions-and-speaker-analytics.md) — `MAX_BULK_MEETING_IDS`, `getSelectionResetKey`, `confirmPermanentDelete`, `requestManualMeetingDeletion` routing, `meetings.getSpeakerAnalytics` API, and media access audit invariants.
 
 ## 🛠️ Troubleshooting
 
