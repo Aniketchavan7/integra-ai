@@ -20,7 +20,10 @@ import {
   user,
   webhookEvents,
 } from "@/db/schema";
-import { reserveAskAiReply } from "@/modules/meetings/server/ask-ai-rate-limit";
+import {
+  isAskAiAllowedByMediaPolicy,
+  reserveAskAiReplyForMediaPolicy,
+} from "@/modules/meetings/server/ask-ai-rate-limit";
 import { applyRetentionGuardedMediaWebhook } from "@/modules/retention/server/webhook-guard";
 import { processWebhookOnce, type RunEffect, webhookEventId } from "@/modules/meetings/server/webhook-events";
 import { openaiModels } from "@/lib/openai-models";
@@ -445,7 +448,32 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
     }
 
     if (userId !== existingAgent.id) {
-      const decision = await reserveAskAiReply(db, channelId, userId, eventId);
+      const [policyRow] = await db
+        .select()
+        .from(meetingAccessPolicies)
+        .where(eq(meetingAccessPolicies.meetingId, existingMeeting.id));
+      const effectivePolicy = resolveEffectiveMediaPolicy(policyRow);
+
+      if (!isAskAiAllowedByMediaPolicy(effectivePolicy)) {
+        return NextResponse.json({
+          status: "skipped",
+          reason: "meeting_media_access_denied",
+        });
+      }
+
+      const decision = await reserveAskAiReplyForMediaPolicy(
+        db,
+        channelId,
+        userId,
+        eventId,
+        effectivePolicy
+      );
+      if (decision === "deny") {
+        return NextResponse.json({
+          status: "skipped",
+          reason: "meeting_media_access_denied",
+        });
+      }
       if (decision === "skip") return NextResponse.json({ status: "ok" });
 
       const channel = streamChat.channel("messaging", channelId);
@@ -485,15 +513,9 @@ async function handleEvent(payload: unknown, eventId: string, runEffect: RunEffe
         return NextResponse.json({ status: "ok" });
       }
 
-      const [policyRow] = await db
-        .select()
-        .from(meetingAccessPolicies)
-        .where(eq(meetingAccessPolicies.meetingId, existingMeeting.id));
-      const effectivePolicy = resolveEffectiveMediaPolicy(policyRow);
-      const transcriptContext =
-        effectivePolicy.revokedAt === null && effectivePolicy.allowTranscript
-          ? await loadTranscriptContext(existingMeeting.transcriptUrl)
-          : null;
+      const transcriptContext = isAskAiAllowedByMediaPolicy(effectivePolicy)
+        ? await loadTranscriptContext(existingMeeting.transcriptUrl)
+        : null;
       const askAiInstructions = `
       You are an AI assistant helping the user revisit a recently completed meeting.
 
