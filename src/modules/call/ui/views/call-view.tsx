@@ -28,6 +28,27 @@ export const CallView = ({ meetingId }: Props) => {
       </main>
     );
   }
+  if (!data.agent) {
+    return (
+      <main className="flex min-h-dvh items-center justify-center bg-zinc-950 p-4 text-white">
+        <section role="alert" className="w-full max-w-md rounded-xl border border-zinc-700 bg-zinc-900 p-6 text-center">
+          <h1 className="text-xl font-semibold">Meeting agent unavailable</h1>
+          <p className="mt-3 text-sm text-zinc-300">
+            This meeting does not have an assigned agent, so the call cannot be started.
+          </p>
+          <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:justify-center">
+            <Button asChild className="bg-white text-zinc-950 hover:bg-zinc-200">
+              <Link href={`/meetings/${meetingId}`}>Back to meeting</Link>
+            </Button>
+            <Button asChild variant="outline" className="border-zinc-500 bg-zinc-900 text-white hover:bg-zinc-800 hover:text-white">
+              <Link href="/meetings">Back to meetings</Link>
+            </Button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   const blockedState = getBlockedMeetingState(data.status);
 
   if (blockedState) {
