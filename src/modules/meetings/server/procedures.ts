@@ -52,6 +52,7 @@ import { bulkCancelMeetings, bulkDeleteMeetings } from "./bulk-actions";
 import { streamChat } from "@/lib/stream-chat";
 import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-transcript";
 import { withRegularStreamRole } from "./stream-user";
+import { generateJoinToken } from "./meeting-join-authorization";
 import { toTranscriptTRPCError } from "./transcript-trpc-error";
 import { inngest } from "@/inngest/client";
 import { canRetrySummary } from "../utils/summary-processing";
@@ -1221,31 +1222,45 @@ export const meetingsRouter = createTRPCRouter({
 
     return { count: updated.length };
   }),
-  generateToken: protectedProcedure.mutation(async ({ ctx }) => {
-    await streamVideo.upsertUsers([
-      withRegularStreamRole({
-        id: ctx.auth.user.id,
-        name: ctx.auth.user.name,
-        image:
-          ctx.auth.user.image ??
-          generateAvatarUri({ seed: ctx.auth.user.name, variant: "initials" }),
-      }),
-    ]);
-
-    const now = Math.floor(Date.now() / 1000);
-    const expirationTime = now + 3600; // 1 Hour
-    // Backdate the token by 60 seconds so a small clock difference between this
-    // server and Stream does not make a new token look issued in the future.
-    const issuedAt = now - 60;
-
-    const token = streamVideo.generateUserToken({
-      user_id: ctx.auth.user.id,
-      exp: expirationTime,
-      iat: issuedAt,
-    });
-
-    return token;
-  }),
+  generateToken: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) =>
+      generateJoinToken({
+        meetingId: input.id,
+        userId: ctx.auth.user.id,
+        findOwnedMeetingStatus: async (meetingId, userId) => {
+          const [meeting] = await db
+            .select({ status: meetings.status })
+            .from(meetings)
+            .where(
+              and(
+                eq(meetings.id, meetingId),
+                eq(meetings.userId, userId)
+              )
+            );
+          return meeting ? z.nativeEnum(MeetingStatus).parse(meeting.status) : null;
+        },
+        upsertStreamUser: async () => {
+          await streamVideo.upsertUsers([
+            withRegularStreamRole({
+              id: ctx.auth.user.id,
+              name: ctx.auth.user.name,
+              image:
+                ctx.auth.user.image ??
+                generateAvatarUri({ seed: ctx.auth.user.name, variant: "initials" }),
+            }),
+          ]);
+        },
+        createToken: () => {
+          const now = Math.floor(Date.now() / 1000);
+          return streamVideo.generateUserToken({
+            user_id: ctx.auth.user.id,
+            exp: now + 3600,
+            iat: now - 60,
+          });
+        },
+      })
+    ),
   cancel: protectedProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
