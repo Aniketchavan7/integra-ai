@@ -1,7 +1,11 @@
+import { nanoid } from "nanoid";
+import { headers } from "next/headers";
+import { assertAgentChangeAllowed, meetingUpdateFields } from "@/lib/update-fields";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import {
   and,
+  asc,
   count,
   desc,
   eq,
@@ -9,29 +13,207 @@ import {
   getTableColumns,
   gte,
   ilike,
+  isNull,
   lte,
   inArray,
   sql,
 } from "drizzle-orm";
 
 import { db } from "@/db";
-import { agents, meetings, user } from "@/db/schema";
+import {
+  agents,
+  meetingAccessPolicies,
+  meetingDecisionItems,
+  meetingMediaAccessLogs,
+  meetingRiskAlerts,
+  meetingRisks,
+  meetings,
+  riskAlertPreferences,
+  user,
+} from "@/db/schema";
+import { containsPattern } from "@/lib/like-pattern";
+import {
+  createDrizzleManualDeletionDeps,
+  requestManualMeetingDeletion,
+} from "@/modules/retention/server/manual-deletion";
 import { streamVideo } from "@/lib/stream-video";
 import { generateAvatarUri } from "@/lib/avatar";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
-import {
-  DEFAULT_PAGE,
-  DEFAULT_PAGE_SIZE,
-  MAX_PAGE_SIZE,
-  MIN_PAGE_SIZE,
-} from "@/constants";
 
 import { MeetingStatus, StreamTranscriptItem } from "../types";
-import { meetingsInsertSchema, meetingsUpdateSchema } from "../schemas";
+import {
+  bulkCancelMeetingsSchema,
+  bulkDeleteMeetingsSchema,
+  meetingsGetManySchema,
+  meetingsInsertSchema,
+  meetingsUpdateSchema,
+} from "../schemas";
+import { bulkCancelMeetings, bulkDeleteMeetings } from "./bulk-actions";
 import { streamChat } from "@/lib/stream-chat";
+import { fetchTranscriptText, parseTranscript, TranscriptError } from "./fetch-transcript";
 import { withRegularStreamRole } from "./stream-user";
+import { toTranscriptTRPCError } from "./transcript-trpc-error";
 import { inngest } from "@/inngest/client";
-import { SUMMARY_FAILURE_MESSAGE } from "@/inngest/functions";
+import { SUMMARY_FAILURE_MESSAGE } from "../utils/summary-processing";
+import {
+  computeSpeakerAnalytics,
+  UNKNOWN_SPEAKER_ID,
+} from "../utils/speaker-analytics";
+import {
+  buildDecisionItemUpdate,
+  DECISION_ITEM_STATUSES,
+  DECISION_ITEM_TYPES,
+} from "./decision-items";
+import {
+  computeUpdatedMediaPolicy,
+  evaluateMediaAccess,
+  MEDIA_ASSET_TYPES,
+  redactMeetingMediaFields,
+  resolveEffectiveMediaPolicy,
+  updateMediaPolicyInputSchema,
+} from "./media-access";
+import {
+  extractRequestContext,
+  issueSignedMediaUrl,
+  recordMediaAccessEvent,
+  toMediaTRPCError,
+} from "./media-access-service";
+import {
+  buildRiskUpdate,
+  DEFAULT_RISK_ALERT_PREFERENCES,
+  reconcileMeetingRiskAlerts,
+  RISK_CATEGORIES,
+  RISK_SEVERITIES,
+  RISK_STATUSES,
+  riskAlertPreferencesSchema,
+} from "./risk-detection";
+import {
+  buildMeetingWebhookIdempotencyKey,
+  emitMeetingWebhookEvent,
+} from "@/modules/webhooks/server/emit";
+
+const decisionItemSelection = {
+  ...getTableColumns(meetingDecisionItems),
+  owner: {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    image: user.image,
+  },
+};
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function reconcileAlertsAfterRiskChange(
+  tx: DbTransaction,
+  params: {
+    userId: string;
+    meetingId: string;
+    closedOrDeletedRiskIds?: readonly string[];
+  }
+) {
+  const [meeting] = await tx
+    .select({ name: meetings.name })
+    .from(meetings)
+    .where(
+      and(eq(meetings.id, params.meetingId), eq(meetings.userId, params.userId))
+    );
+
+  if (!meeting) {
+    return;
+  }
+
+  const [prefRow] = await tx
+    .select({ digestOnly: riskAlertPreferences.digestOnly })
+    .from(riskAlertPreferences)
+    .where(eq(riskAlertPreferences.userId, params.userId));
+
+  await reconcileMeetingRiskAlerts(
+    {
+      loadMeetingAlerts: async (userId, meetingId) =>
+        tx
+          .select({
+            id: meetingRiskAlerts.id,
+            userId: meetingRiskAlerts.userId,
+            meetingId: meetingRiskAlerts.meetingId,
+            highestSeverity: meetingRiskAlerts.highestSeverity,
+            riskCount: meetingRiskAlerts.riskCount,
+            summary: meetingRiskAlerts.summary,
+            riskIds: meetingRiskAlerts.riskIds,
+            acknowledgedAt: meetingRiskAlerts.acknowledgedAt,
+            dedupKey: meetingRiskAlerts.dedupKey,
+          })
+          .from(meetingRiskAlerts)
+          .where(
+            and(
+              eq(meetingRiskAlerts.userId, userId),
+              eq(meetingRiskAlerts.meetingId, meetingId)
+            )
+          )
+          .for("update"),
+      loadOpenMeetingRisks: async (userId, meetingId) =>
+        tx
+          .select({
+            id: meetingRisks.id,
+            category: meetingRisks.category,
+            severity: meetingRisks.severity,
+            title: meetingRisks.title,
+            confidence: meetingRisks.confidence,
+            status: meetingRisks.status,
+          })
+          .from(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.userId, userId),
+              eq(meetingRisks.meetingId, meetingId),
+              eq(meetingRisks.status, "open")
+            )
+          ),
+      updateAlert: async (update) => {
+        await tx
+          .update(meetingRiskAlerts)
+          .set({
+            riskIds: update.riskIds,
+            riskCount: update.riskCount,
+            highestSeverity: update.highestSeverity,
+            summary: update.summary,
+            acknowledgedAt: update.acknowledgedAt,
+            dedupKey: update.dedupKey,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(meetingRiskAlerts.id, update.id),
+              eq(meetingRiskAlerts.userId, params.userId)
+            )
+          );
+      },
+    },
+    {
+      userId: params.userId,
+      meetingId: params.meetingId,
+      meetingName: meeting.name,
+      closedOrDeletedRiskIds: params.closedOrDeletedRiskIds,
+      digestOnly: prefRow?.digestOnly,
+    }
+  );
+}
+
+const meetingRiskSelection = {
+  ...getTableColumns(meetingRisks),
+  owner: {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    image: user.image,
+  },
+};
+
+const isUniqueViolation = (error: unknown) =>
+  typeof error === "object" &&
+  error !== null &&
+  "code" in error &&
+  (error as { code?: unknown }).code === "23505";
 
 export const meetingsRouter = createTRPCRouter({
   retrySummaryProcessing: protectedProcedure
@@ -57,7 +239,7 @@ export const meetingsRouter = createTRPCRouter({
 
       const [claimedMeeting] = await db
         .update(meetings)
-        .set({ status: "processing", summary: null })
+        .set({ status: "processing", summary: null, updatedAt: new Date() })
         .where(
           and(
             eq(meetings.id, input.id),
@@ -72,11 +254,16 @@ export const meetingsRouter = createTRPCRouter({
         throw new TRPCError({ code: "CONFLICT", message: "Summary processing is already in progress" });
       }
 
+      let inngestEventId: string | undefined;
       try {
-        await inngest.send({
+        const sendResult = await inngest.send({
           name: "meetings/processing",
           data: { meetingId: claimedMeeting.id, transcriptUrl: claimedMeeting.transcriptUrl },
         });
+        const ids = (sendResult as { ids?: unknown[] } | undefined)?.ids;
+        if (Array.isArray(ids) && typeof ids[0] === "string") {
+          inngestEventId = ids[0];
+        }
       } catch (error) {
         await db
           .update(meetings)
@@ -86,76 +273,152 @@ export const meetingsRouter = createTRPCRouter({
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Unable to retry summary processing" });
       }
 
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.processing",
+        meeting: claimedMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.processing",
+          meeting: claimedMeeting,
+          qualifier: inngestEventId,
+        }),
+      });
+
       return { status: "processing" as const };
     }),
   generateChatToken: protectedProcedure.mutation(async ({ ctx }) => {
-    const token = streamChat.createToken(ctx.auth.user.id);
+    const now = Math.floor(Date.now() / 1000);
+    // Expires after one hour, so a leaked token does not work forever. The
+    // issued-at time is 60 seconds back to allow for small clock differences.
+    const token = streamChat.createToken(
+      ctx.auth.user.id,
+      now + 3600,
+      now - 60
+    );
     await streamChat.upsertUser(
-      withRegularStreamRole({ id: ctx.auth.user.id })
+      withRegularStreamRole({
+        id: ctx.auth.user.id,
+        name: ctx.auth.user.name,
+        image:
+          ctx.auth.user.image ??
+          generateAvatarUri({ seed: ctx.auth.user.name, variant: "initials" }),
+      })
     );
     return token;
   }),
   getTranscript: protectedProcedure
     .input(z.object({ id: z.string() }))
     .query(async ({ input, ctx }) => {
-      const [existingMeeting] = await db
-        .select()
+      const reqContext = extractRequestContext(await headers());
+      const [row] = await db
+        .select({
+          meeting: meetings,
+          policy: meetingAccessPolicies,
+        })
         .from(meetings)
-        .where(
-          and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
-        );
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(eq(meetings.id, input.id));
+
+      const existingMeeting = row?.meeting ?? null;
 
       if (!existingMeeting) {
+        await recordMediaAccessEvent({
+          meetingExists: false,
+          targetMeetingId: input.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "meeting_not_found",
+          ...reqContext,
+        });
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Meeting not found",
         });
       }
 
-      if (!existingMeeting.transcriptUrl) {
-        return [];
+      if (existingMeeting.userId !== ctx.auth.user.id) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "forbidden",
+          policyVersion: row?.policy?.policyVersion ?? 1,
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
       }
 
-      let response: Response;
-      try {
-        response = await fetch(existingMeeting.transcriptUrl, {
-          signal: AbortSignal.timeout(10_000),
+      const evaluation = evaluateMediaAccess({
+        actorUserId: ctx.auth.user.id,
+        meeting: existingMeeting,
+        policy: row?.policy ?? null,
+        asset: "transcript",
+      });
+
+      if (!evaluation.allowed) {
+        if (evaluation.reason === "asset_missing") {
+          await recordMediaAccessEvent({
+            meetingExists: true,
+            targetMeetingId: existingMeeting.id,
+            actorUserId: ctx.auth.user.id,
+            assetType: "transcript",
+            action: "transcript_view",
+            outcome: "denied",
+            denialReason: "asset_missing",
+            policyVersion: evaluation.policy?.policyVersion ?? null,
+            ...reqContext,
+          });
+          return [];
+        }
+
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: evaluation.reason,
+          policyVersion: evaluation.policy?.policyVersion ?? null,
+          ...reqContext,
         });
-      } catch (error) {
-        throw new TRPCError({
-          code:
-            error instanceof Error && error.name === "TimeoutError"
-              ? "GATEWAY_TIMEOUT"
-              : "SERVICE_UNAVAILABLE",
-          message: "Unable to retrieve the transcript. Please try again.",
-        });
+        throw toMediaTRPCError(evaluation);
       }
 
-      if (!response.ok) {
-        throw new TRPCError({
-          code: "BAD_GATEWAY",
-          message: "Unable to retrieve the transcript. Please try again.",
-        });
-      }
+      await recordMediaAccessEvent({
+        meetingExists: true,
+        targetMeetingId: existingMeeting.id,
+        actorUserId: ctx.auth.user.id,
+        assetType: "transcript",
+        action: "transcript_view",
+        outcome: "allowed",
+        policyVersion: evaluation.policy.policyVersion,
+        ...reqContext,
+      });
 
       let transcript: StreamTranscriptItem[];
       try {
-        const text = await response.text();
-        transcript = text
-          .split(/\r?\n/)
-          .filter((line) => line.trim().length > 0)
-          .map((line) => JSON.parse(line) as StreamTranscriptItem);
+        transcript = parseTranscript(
+          await fetchTranscriptText(evaluation.providerUrl, {
+            timeoutMs: 10_000,
+          })
+        );
       } catch (error) {
-        throw new TRPCError({
-          code:
-            error instanceof Error && error.name === "TimeoutError"
-              ? "GATEWAY_TIMEOUT"
-              : "BAD_GATEWAY",
-          message:
-            error instanceof Error && error.name === "TimeoutError"
-              ? "The transcript request timed out. Please try again."
-              : "The transcript could not be read. Please try again.",
-        });
+        // An empty file means nobody spoke, which the UI already handles.
+        if (error instanceof TranscriptError && error.code === "EMPTY") {
+          return [];
+        }
+        throw toTranscriptTRPCError(error);
       }
 
       const speakerIds = [
@@ -220,40 +483,790 @@ export const meetingsRouter = createTRPCRouter({
 
       return transcriptWithSpeakers;
     }),
+  getSpeakerAnalytics: protectedProcedure
+    .input(z.object({ id: z.string() }))
+    .query(async ({ input, ctx }) => {
+      const emptyAnalytics = {
+        totalTalkTimeMs: 0,
+        totalTurns: 0,
+        speakers: [] as Array<{
+          speakerId: string;
+          name: string;
+          image: string;
+          totalDurationMs: number;
+          turnCount: number;
+          longestMonologueMs: number;
+          percentage: number;
+        }>,
+      };
+
+      const reqContext = extractRequestContext(await headers());
+      const [row] = await db
+        .select({
+          meeting: meetings,
+          policy: meetingAccessPolicies,
+        })
+        .from(meetings)
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(eq(meetings.id, input.id));
+
+      const existingMeeting = row?.meeting ?? null;
+
+      if (!existingMeeting) {
+        await recordMediaAccessEvent({
+          meetingExists: false,
+          targetMeetingId: input.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "meeting_not_found",
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      if (existingMeeting.userId !== ctx.auth.user.id) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: "forbidden",
+          policyVersion: row?.policy?.policyVersion ?? 1,
+          ...reqContext,
+        });
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      const evaluation = evaluateMediaAccess({
+        actorUserId: ctx.auth.user.id,
+        meeting: existingMeeting,
+        policy: row?.policy ?? null,
+        asset: "transcript",
+      });
+
+      if (!evaluation.allowed) {
+        await recordMediaAccessEvent({
+          meetingExists: true,
+          targetMeetingId: existingMeeting.id,
+          actorUserId: ctx.auth.user.id,
+          assetType: "transcript",
+          action: "transcript_view",
+          outcome: "denied",
+          denialReason: evaluation.reason,
+          policyVersion: evaluation.policy?.policyVersion ?? null,
+          ...reqContext,
+        });
+        if (evaluation.reason === "asset_missing") {
+          return emptyAnalytics;
+        }
+        throw toMediaTRPCError(evaluation);
+      }
+
+      await recordMediaAccessEvent({
+        meetingExists: true,
+        targetMeetingId: existingMeeting.id,
+        actorUserId: ctx.auth.user.id,
+        assetType: "transcript",
+        action: "transcript_view",
+        outcome: "allowed",
+        policyVersion: evaluation.policy.policyVersion,
+        ...reqContext,
+      });
+
+      let transcript: StreamTranscriptItem[];
+      try {
+        transcript = parseTranscript(
+          await fetchTranscriptText(evaluation.providerUrl, {
+            timeoutMs: 10_000,
+          })
+        );
+      } catch (error) {
+        if (error instanceof TranscriptError && error.code === "EMPTY") {
+          return emptyAnalytics;
+        }
+        throw toTranscriptTRPCError(error);
+      }
+
+      const analytics = computeSpeakerAnalytics(transcript);
+      const speakerIds = analytics.speakers
+        .map((speaker) => speaker.speakerId)
+        .filter((speakerId) => speakerId !== UNKNOWN_SPEAKER_ID);
+
+      const speakerMap = new Map<string, { name: string; image: string }>();
+      if (speakerIds.length > 0) {
+        const [userSpeakers, agentSpeakers] = await Promise.all([
+          db
+            .select({
+              id: user.id,
+              name: user.name,
+              image: user.image,
+            })
+            .from(user)
+            .where(inArray(user.id, speakerIds)),
+          db
+            .select({
+              id: agents.id,
+              name: agents.name,
+            })
+            .from(agents)
+            .where(inArray(agents.id, speakerIds)),
+        ]);
+
+        for (const speaker of userSpeakers) {
+          speakerMap.set(speaker.id, {
+            name: speaker.name,
+            image:
+              speaker.image ??
+              generateAvatarUri({ seed: speaker.name, variant: "initials" }),
+          });
+        }
+
+        for (const speaker of agentSpeakers) {
+          speakerMap.set(speaker.id, {
+            name: speaker.name,
+            image: generateAvatarUri({
+              seed: speaker.name,
+              variant: "botttsNeutral",
+            }),
+          });
+        }
+      }
+
+      return {
+        totalTalkTimeMs: analytics.totalTalkTimeMs,
+        totalTurns: analytics.totalTurns,
+        speakers: analytics.speakers.map((speaker) => {
+          const resolved = speakerMap.get(speaker.speakerId);
+          return {
+            ...speaker,
+            name: resolved?.name ?? "Unknown",
+            image:
+              resolved?.image ??
+              generateAvatarUri({ seed: "Unknown", variant: "initials" }),
+          };
+        }),
+      };
+    }),
+  getDecisionItems: protectedProcedure
+    .input(
+      z.object({
+        meetingId: z.string().min(1),
+        type: z.enum(DECISION_ITEM_TYPES).nullish(),
+        status: z.enum(DECISION_ITEM_STATUSES).nullish(),
+      })
+    )
+    .query(async ({ ctx, input }) => {
+      const [existingMeeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+
+      return db
+        .select(decisionItemSelection)
+        .from(meetingDecisionItems)
+        .leftJoin(user, eq(meetingDecisionItems.ownerUserId, user.id))
+        .where(
+          and(
+            eq(meetingDecisionItems.meetingId, input.meetingId),
+            eq(meetingDecisionItems.userId, ctx.auth.user.id),
+            input.type ? eq(meetingDecisionItems.type, input.type) : undefined,
+            input.status
+              ? eq(meetingDecisionItems.status, input.status)
+              : undefined
+          )
+        )
+        .orderBy(
+          desc(meetingDecisionItems.createdAt),
+          desc(meetingDecisionItems.id)
+        );
+    }),
+  getOpenDecisionItems: protectedProcedure
+    .input(
+      z.object({
+        type: z.enum(DECISION_ITEM_TYPES).nullish(),
+        status: z.enum(DECISION_ITEM_STATUSES).nullish(),
+      })
+    )
+    .query(async ({ ctx, input }) => {
+      // Account-wide register: by default everything still needing review
+      // or an answer (suggested and open), across all of the user's meetings.
+      return db
+        .select({
+          ...decisionItemSelection,
+          meetingName: meetings.name,
+        })
+        .from(meetingDecisionItems)
+        .innerJoin(meetings, eq(meetingDecisionItems.meetingId, meetings.id))
+        .leftJoin(user, eq(meetingDecisionItems.ownerUserId, user.id))
+        .where(
+          and(
+            eq(meetingDecisionItems.userId, ctx.auth.user.id),
+            eq(meetings.userId, ctx.auth.user.id),
+            input.type ? eq(meetingDecisionItems.type, input.type) : undefined,
+            input.status
+              ? eq(meetingDecisionItems.status, input.status)
+              : inArray(meetingDecisionItems.status, ["suggested", "open"])
+          )
+        )
+        .orderBy(
+          desc(meetingDecisionItems.createdAt),
+          desc(meetingDecisionItems.id)
+        )
+        .limit(200);
+    }),
+  updateDecisionItem: protectedProcedure
+    .input(
+      z.object({
+        id: z.string().min(1),
+        type: z.enum(DECISION_ITEM_TYPES).optional(),
+        text: z.string().trim().min(1).max(500).optional(),
+        status: z.enum(DECISION_ITEM_STATUSES).optional(),
+        ownerName: z.string().trim().max(120).nullable().optional(),
+        // Only the signed-in user can be linked manually; extraction links
+        // other workspace members who took part in the meeting.
+        assignToMe: z.boolean().optional(),
+        clearOwner: z.boolean().optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const [existingItem] = await db
+        .select()
+        .from(meetingDecisionItems)
+        .where(
+          and(
+            eq(meetingDecisionItems.id, input.id),
+            eq(meetingDecisionItems.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingItem) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Decision item not found",
+        });
+      }
+
+      const fields = buildDecisionItemUpdate(existingItem, {
+        type: input.type,
+        text: input.text,
+        status: input.status,
+        ownerName: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.name
+            : input.ownerName,
+        ownerUserId: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.id
+            : undefined,
+      });
+
+      try {
+        const [updatedItem] = await db
+          .update(meetingDecisionItems)
+          .set(fields)
+          .where(
+            and(
+              eq(meetingDecisionItems.id, input.id),
+              eq(meetingDecisionItems.userId, ctx.auth.user.id)
+            )
+          )
+          .returning();
+
+        if (!updatedItem) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Decision item not found",
+          });
+        }
+        return updatedItem;
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Another item with the same text already exists in this meeting",
+          });
+        }
+        throw error;
+      }
+    }),
+  resolveDecisionItem: protectedProcedure
+    .input(z.object({ id: z.string().min(1), resolved: z.boolean() }))
+    .mutation(async ({ ctx, input }) => {
+      const [existingItem] = await db
+        .select()
+        .from(meetingDecisionItems)
+        .where(
+          and(
+            eq(meetingDecisionItems.id, input.id),
+            eq(meetingDecisionItems.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingItem) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Decision item not found",
+        });
+      }
+
+      const [updatedItem] = await db
+        .update(meetingDecisionItems)
+        .set(
+          buildDecisionItemUpdate(existingItem, {
+            status: input.resolved ? "resolved" : "open",
+          })
+        )
+        .where(
+          and(
+            eq(meetingDecisionItems.id, input.id),
+            eq(meetingDecisionItems.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!updatedItem) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Decision item not found",
+        });
+      }
+      return updatedItem;
+    }),
+  removeDecisionItem: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const [removedItem] = await db
+        .delete(meetingDecisionItems)
+        .where(
+          and(
+            eq(meetingDecisionItems.id, input.id),
+            eq(meetingDecisionItems.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!removedItem) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Decision item not found",
+        });
+      }
+      return removedItem;
+    }),
+  getRisks: protectedProcedure
+    .input(
+      z.object({
+        meetingId: z.string().min(1),
+        category: z.enum(RISK_CATEGORIES).nullish(),
+        severity: z.enum(RISK_SEVERITIES).nullish(),
+        status: z.enum(RISK_STATUSES).nullish(),
+      })
+    )
+    .query(async ({ ctx, input }) => {
+      const [existingMeeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingMeeting) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+      }
+
+      return db
+        .select(meetingRiskSelection)
+        .from(meetingRisks)
+        .leftJoin(user, eq(meetingRisks.ownerUserId, user.id))
+        .where(
+          and(
+            eq(meetingRisks.meetingId, input.meetingId),
+            eq(meetingRisks.userId, ctx.auth.user.id),
+            input.category ? eq(meetingRisks.category, input.category) : undefined,
+            input.severity ? eq(meetingRisks.severity, input.severity) : undefined,
+            input.status ? eq(meetingRisks.status, input.status) : undefined
+          )
+        )
+        .orderBy(
+          sql`case ${meetingRisks.status} when 'open' then 0 when 'resolved' then 1 else 2 end`,
+          sql`case ${meetingRisks.severity} when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end`,
+          desc(meetingRisks.createdAt),
+          desc(meetingRisks.id)
+        );
+    }),
+  updateRisk: protectedProcedure
+    .input(
+      z
+        .object({
+          id: z.string().min(1),
+          category: z.enum(RISK_CATEGORIES).optional(),
+          severity: z.enum(RISK_SEVERITIES).optional(),
+          status: z.enum(RISK_STATUSES).optional(),
+          title: z.string().trim().min(1).max(240).optional(),
+          description: z.string().trim().max(1_000).nullable().optional(),
+          ownerName: z.string().trim().max(120).nullable().optional(),
+          assignToMe: z.boolean().optional(),
+          clearOwner: z.boolean().optional(),
+        })
+        .refine((val) => !(val.assignToMe && val.clearOwner), {
+          message: "Cannot pass both assignToMe and clearOwner",
+        })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const [existingRisk] = await db
+        .select()
+        .from(meetingRisks)
+        .where(
+          and(
+            eq(meetingRisks.id, input.id),
+            eq(meetingRisks.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!existingRisk) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk finding not found",
+        });
+      }
+
+      const fields = buildRiskUpdate(existingRisk, {
+        category: input.category,
+        severity: input.severity,
+        status: input.status,
+        title: input.title,
+        description: input.description,
+        ownerName: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.name
+            : input.ownerName,
+        ownerUserId: input.clearOwner
+          ? null
+          : input.assignToMe
+            ? ctx.auth.user.id
+            : input.ownerName !== undefined
+              ? null
+              : undefined,
+      });
+
+      try {
+        return await db.transaction(async (tx) => {
+          const [updatedRisk] = await tx
+            .update(meetingRisks)
+            .set(fields)
+            .where(
+              and(
+                eq(meetingRisks.id, input.id),
+                eq(meetingRisks.userId, ctx.auth.user.id)
+              )
+            )
+            .returning();
+
+          if (!updatedRisk) {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Risk finding not found",
+            });
+          }
+
+          await reconcileAlertsAfterRiskChange(tx, {
+            userId: ctx.auth.user.id,
+            meetingId: updatedRisk.meetingId,
+            closedOrDeletedRiskIds:
+              updatedRisk.status !== "open" ? [updatedRisk.id] : [],
+          });
+
+          return updatedRisk;
+        });
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Another risk with the same category and title already exists in this meeting",
+          });
+        }
+        throw error;
+      }
+    }),
+  resolveRisk: protectedProcedure
+    .input(
+      z.object({
+        id: z.string().min(1),
+        status: z.enum(RISK_STATUSES),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      return db.transaction(async (tx) => {
+        const [existingRisk] = await tx
+          .select()
+          .from(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
+          );
+
+        if (!existingRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+
+        const [updatedRisk] = await tx
+          .update(meetingRisks)
+          .set(buildRiskUpdate(existingRisk, { status: input.status }))
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
+          )
+          .returning();
+
+        if (!updatedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+
+        if (updatedRisk.status !== "open") {
+          await reconcileAlertsAfterRiskChange(tx, {
+            userId: ctx.auth.user.id,
+            meetingId: updatedRisk.meetingId,
+            closedOrDeletedRiskIds: [updatedRisk.id],
+          });
+        }
+
+        return updatedRisk;
+      });
+    }),
+  removeRisk: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      return db.transaction(async (tx) => {
+        const [removedRisk] = await tx
+          .delete(meetingRisks)
+          .where(
+            and(
+              eq(meetingRisks.id, input.id),
+              eq(meetingRisks.userId, ctx.auth.user.id)
+            )
+          )
+          .returning();
+
+        if (!removedRisk) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Risk finding not found",
+          });
+        }
+
+        await reconcileAlertsAfterRiskChange(tx, {
+          userId: ctx.auth.user.id,
+          meetingId: removedRisk.meetingId,
+          closedOrDeletedRiskIds: [removedRisk.id],
+        });
+
+        return removedRisk;
+      });
+    }),
+  getRiskAlertPreferences: protectedProcedure.query(async ({ ctx }) => {
+    const [existing] = await db
+      .select()
+      .from(riskAlertPreferences)
+      .where(eq(riskAlertPreferences.userId, ctx.auth.user.id));
+
+    return (
+      existing ?? {
+        id: null,
+        userId: ctx.auth.user.id,
+        ...DEFAULT_RISK_ALERT_PREFERENCES,
+        createdAt: null,
+        updatedAt: null,
+      }
+    );
+  }),
+  updateRiskAlertPreferences: protectedProcedure
+    .input(riskAlertPreferencesSchema)
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [saved] = await db
+        .insert(riskAlertPreferences)
+        .values({
+          userId: ctx.auth.user.id,
+          enabled: input.enabled,
+          inAppEnabled: input.inAppEnabled,
+          minSeverity: input.minSeverity,
+          minConfidence: input.minConfidence,
+          categories: input.categories,
+          digestOnly: input.digestOnly,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: riskAlertPreferences.userId,
+          set: {
+            enabled: input.enabled,
+            inAppEnabled: input.inAppEnabled,
+            minSeverity: input.minSeverity,
+            minConfidence: input.minConfidence,
+            categories: input.categories,
+            digestOnly: input.digestOnly,
+            updatedAt: now,
+          },
+        })
+        .returning();
+
+      return saved;
+    }),
+  getRiskAlerts: protectedProcedure
+    .input(
+      z
+        .object({
+          meetingId: z.string().min(1).optional(),
+          includeAcknowledged: z.boolean().default(false),
+        })
+        .default({ includeAcknowledged: false })
+    )
+    .query(async ({ ctx, input }) => {
+      return db
+        .select({
+          ...getTableColumns(meetingRiskAlerts),
+          meetingName: meetings.name,
+        })
+        .from(meetingRiskAlerts)
+        .innerJoin(meetings, eq(meetingRiskAlerts.meetingId, meetings.id))
+        .where(
+          and(
+            eq(meetingRiskAlerts.userId, ctx.auth.user.id),
+            eq(meetings.userId, ctx.auth.user.id),
+            input.meetingId
+              ? eq(meetingRiskAlerts.meetingId, input.meetingId)
+              : undefined,
+            input.includeAcknowledged
+              ? undefined
+              : isNull(meetingRiskAlerts.acknowledgedAt)
+          )
+        )
+        .orderBy(desc(meetingRiskAlerts.createdAt), desc(meetingRiskAlerts.id))
+        .limit(50);
+    }),
+  acknowledgeRiskAlert: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const [updated] = await db
+        .update(meetingRiskAlerts)
+        .set({ acknowledgedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(meetingRiskAlerts.id, input.id),
+            eq(meetingRiskAlerts.userId, ctx.auth.user.id)
+          )
+        )
+        .returning();
+
+      if (!updated) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Risk alert not found",
+        });
+      }
+      return updated;
+    }),
+  acknowledgeAllRiskAlerts: protectedProcedure.mutation(async ({ ctx }) => {
+    const now = new Date();
+    const updated = await db
+      .update(meetingRiskAlerts)
+      .set({ acknowledgedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(meetingRiskAlerts.userId, ctx.auth.user.id),
+          isNull(meetingRiskAlerts.acknowledgedAt)
+        )
+      )
+      .returning({ id: meetingRiskAlerts.id });
+
+    return { count: updated.length };
+  }),
   generateToken: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
-    const assertJoinable = async () => {
-      const [meeting] = await db.select({ status: meetings.status })
-        .from(meetings)
-        .where(and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id)));
-      if (!meeting) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
-      }
-      if (meeting.status !== "upcoming" && meeting.status !== "active") {
-        throw new TRPCError({ code: "CONFLICT", message: "Meeting is no longer joinable" });
-      }
-    };
-    await assertJoinable();
-    await streamVideo.upsertUsers([
-      withRegularStreamRole({
-        id: ctx.auth.user.id,
-        name: ctx.auth.user.name,
-        image:
-          ctx.auth.user.image ??
-          generateAvatarUri({ seed: ctx.auth.user.name, variant: "initials" }),
-      }),
-    ]);
+      const assertJoinable = async () => {
+        const [meeting] = await db
+          .select({ status: meetings.status })
+          .from(meetings)
+          .where(
+            and(
+              eq(meetings.id, input.id),
+              eq(meetings.userId, ctx.auth.user.id)
+            )
+          );
 
-    // Recheck after the asynchronous Stream user upsert.
-    await assertJoinable();
-    const expirationTime = Math.floor(Date.now() / 1000) + 3600; // 1 Hour
-    const issuedAt = Math.floor(Date.now() / 1000) - 60;
+        if (!meeting) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+        }
+        if (meeting.status !== MeetingStatus.Upcoming && meeting.status !== MeetingStatus.Active) {
+          throw new TRPCError({ code: "CONFLICT", message: "Meeting is no longer joinable" });
+        }
+      };
+
+      await assertJoinable();
+      await streamVideo.upsertUsers([
+        withRegularStreamRole({
+          id: ctx.auth.user.id,
+          name: ctx.auth.user.name,
+          image:
+            ctx.auth.user.image ??
+            generateAvatarUri({ seed: ctx.auth.user.name, variant: "initials" }),
+        }),
+      ]);
+
+      // Recheck after the asynchronous Stream user upsert to close the
+      // cancellation/processing race before issuing a token.
+      await assertJoinable();
+
+      const now = Math.floor(Date.now() / 1000);
+    const expirationTime = now + 3600; // 1 Hour
+    // Backdate the token by 60 seconds so a small clock difference between this
+    // server and Stream does not make a new token look issued in the future.
+    const issuedAt = now - 60;
 
     const token = streamVideo.generateUserToken({
       user_id: ctx.auth.user.id,
       exp: expirationTime,
-      validity_in_seconds: issuedAt,
+      iat: issuedAt,
     });
 
     return token;
@@ -306,31 +1319,149 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
-      return cancelledMeeting;
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.cancelled",
+        meeting: cancelledMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.cancelled",
+          meeting: cancelledMeeting,
+        }),
+      });
+
+      return redactMeetingMediaFields(cancelledMeeting);
     }),
   remove: protectedProcedure
-    .input(z.object({ id: z.string() }))
+    .input(
+      z.object({
+        id: z.string().min(1),
+        confirmPermanentDelete: z.boolean().optional(),
+        reason: z.string().trim().max(500).optional(),
+      })
+    )
     .mutation(async ({ ctx, input }) => {
-      const [removedMeeting] = await db
-        .delete(meetings)
-        .where(
-          and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
-        )
-        .returning();
+      const { meeting, request } = await requestManualMeetingDeletion(
+        createDrizzleManualDeletionDeps(),
+        {
+          userId: ctx.auth.user.id,
+          meetingId: input.id,
+          scope: "meeting",
+          reason: input.reason,
+          executeImmediately: true,
+          confirmPermanentDelete: input.confirmPermanentDelete,
+          via: "meetings.remove",
+        }
+      );
 
-      if (!removedMeeting) {
+      if (request.status !== "completed") {
+        const isLegalHold = Boolean(
+          request.lastError?.toLowerCase().includes("legal hold")
+        );
         throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Meeting not found",
+          code: isLegalHold ? "PRECONDITION_FAILED" : "INTERNAL_SERVER_ERROR",
+          message:
+            request.lastError ||
+            "Meeting deletion failed partway through. Retry from Settings > Retention & Deletion.",
         });
       }
-      return removedMeeting;
+
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.deleted",
+        meeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.deleted",
+          meeting,
+        }),
+      });
+
+      return redactMeetingMediaFields(meeting);
+    }),
+  bulkCancel: protectedProcedure
+    .input(bulkCancelMeetingsSchema)
+    .mutation(async ({ ctx, input }) => {
+      return bulkCancelMeetings(
+        {
+          getMeetingsByIds: async (ids, userId) =>
+            db
+              .select({
+                id: meetings.id,
+                userId: meetings.userId,
+                name: meetings.name,
+                agentId: meetings.agentId,
+                status: meetings.status,
+              })
+              .from(meetings)
+              .where(
+                and(eq(meetings.userId, userId), inArray(meetings.id, [...ids]))
+              ),
+          cancelUpcomingMeeting: async (meetingId, userId) => {
+            const [cancelledMeeting] = await db
+              .update(meetings)
+              .set({ status: "cancelled" })
+              .where(
+                and(
+                  eq(meetings.id, meetingId),
+                  eq(meetings.userId, userId),
+                  eq(meetings.status, "upcoming")
+                )
+              )
+              .returning({
+                id: meetings.id,
+                userId: meetings.userId,
+                name: meetings.name,
+                agentId: meetings.agentId,
+                status: meetings.status,
+              });
+            return cancelledMeeting ?? null;
+          },
+          emitCancelledWebhook: async (meeting) => {
+            await emitMeetingWebhookEvent({
+              eventType: "meeting.cancelled",
+              meeting,
+              idempotencyKey: buildMeetingWebhookIdempotencyKey({
+                eventType: "meeting.cancelled",
+                meeting,
+              }),
+            });
+          },
+        },
+        {
+          userId: ctx.auth.user.id,
+          ids: input.ids,
+        }
+      );
+    }),
+  bulkDelete: protectedProcedure
+    .input(bulkDeleteMeetingsSchema)
+    .mutation(async ({ ctx, input }) => {
+      const deletionDeps = createDrizzleManualDeletionDeps();
+      return bulkDeleteMeetings(
+        {
+          requestDeletion: (deletionInput) =>
+            requestManualMeetingDeletion(deletionDeps, deletionInput),
+          emitDeletedWebhook: async (meeting) => {
+            await emitMeetingWebhookEvent({
+              eventType: "meeting.deleted",
+              meeting,
+              idempotencyKey: buildMeetingWebhookIdempotencyKey({
+                eventType: "meeting.deleted",
+                meeting,
+              }),
+            });
+          },
+        },
+        {
+          userId: ctx.auth.user.id,
+          ids: input.ids,
+          confirmPermanentDelete: input.confirmPermanentDelete,
+          reason: input.reason,
+        }
+      );
     }),
   update: protectedProcedure
     .input(meetingsUpdateSchema)
     .mutation(async ({ ctx, input }) => {
       const [existingMeeting] = await db
-        .select({ id: meetings.id, agentId: meetings.agentId })
+        .select({ id: meetings.id, agentId: meetings.agentId, status: meetings.status })
         .from(meetings)
         .where(
           and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
@@ -344,6 +1475,7 @@ export const meetingsRouter = createTRPCRouter({
       }
 
       const agentChanged = input.agentId !== existingMeeting.agentId;
+      assertAgentChangeAllowed(agentChanged, existingMeeting.status);
       if (agentChanged) {
         const [ownedAgent] = await db
           .select({ id: agents.id })
@@ -365,16 +1497,13 @@ export const meetingsRouter = createTRPCRouter({
 
       const [updatedMeeting] = await db
         .update(meetings)
-        .set({
-          ...input,
-          ...(input.agenda === undefined
-            ? {}
-            : { agenda: input.agenda?.trim() ? input.agenda : null }),
-        })
+        .set(meetingUpdateFields(input, agentChanged))
         .where(
           and(
             eq(meetings.id, input.id),
             eq(meetings.userId, ctx.auth.user.id),
+            // Recheck status at write time to guard concurrent lifecycle transitions.
+            agentChanged ? eq(meetings.status, MeetingStatus.Upcoming) : undefined,
             agentChanged
               ? exists(
                   db
@@ -393,12 +1522,32 @@ export const meetingsRouter = createTRPCRouter({
         .returning();
 
       if (!updatedMeeting) {
+        const [currentMeeting] = await db
+          .select({ status: meetings.status })
+          .from(meetings)
+          .where(
+            and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
+          );
+
+        if (!currentMeeting) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Meeting not found" });
+        }
+        assertAgentChangeAllowed(agentChanged, currentMeeting.status);
         throw new TRPCError({
           code: "NOT_FOUND",
           message: agentChanged ? "Agent not found" : "Meeting not found",
         });
       }
-      return updatedMeeting;
+      await emitMeetingWebhookEvent({
+        eventType: "meeting.updated",
+        meeting: updatedMeeting,
+        idempotencyKey: buildMeetingWebhookIdempotencyKey({
+          eventType: "meeting.updated",
+          meeting: updatedMeeting,
+        }),
+      });
+
+      return redactMeetingMediaFields(updatedMeeting);
     }),
   create: protectedProcedure
     .input(meetingsInsertSchema)
@@ -420,45 +1569,14 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
-      // Insert from the owned agent row to make the ownership check atomic with
-      // meeting creation. A concurrent agent deletion therefore cannot pass
-      // validation and still create a meeting.
-      const [createdMeeting] = await db
-        .insert(meetings)
-        .select(
-          db
-            .select({
-              name: sql<string>`${input.name}`.as("name"),
-              userId: sql<string>`${ctx.auth.user.id}`.as("user_id"),
-              agentId: agents.id,
-              agenda: sql<string | null>`${input.agenda?.trim() ? input.agenda : null}::text`.as(
-                "agenda"
-              ),
-            })
-            .from(agents)
-            .where(
-              and(
-                eq(agents.id, input.agentId),
-                eq(agents.userId, ctx.auth.user.id)
-              )
-            )
-        )
-        .returning();
-
-      if (!createdMeeting) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Agent not found",
-        });
-      }
-
-      const call = streamVideo.video.call("default", createdMeeting.id);
+      const meetingId = nanoid();
+      const call = streamVideo.video.call("default", meetingId);
       await call.create({
         data: {
           created_by_id: ctx.auth.user.id,
           custom: {
-            meetingId: createdMeeting.id,
-            meetingName: createdMeeting.name,
+            meetingId,
+            meetingName: input.name,
           },
           settings_override: {
             transcription: {
@@ -474,19 +1592,272 @@ export const meetingsRouter = createTRPCRouter({
         },
       });
 
-      await streamVideo.upsertUsers([
-        {
-          id: existingAgent.id,
-          name: existingAgent.name,
-          role: "user",
-          image: generateAvatarUri({
-            seed: existingAgent.name,
-            variant: "botttsNeutral",
-          }),
-        },
-      ]);
+      // Only publish the meeting after Stream has both the call and its agent.
+      try {
+        await streamVideo.upsertUsers([
+          {
+            id: existingAgent.id,
+            name: existingAgent.name,
+            role: "user",
+            image: generateAvatarUri({
+              seed: existingAgent.name,
+              variant: "botttsNeutral",
+            }),
+          },
+        ]);
 
-      return createdMeeting;
+        // Recheck ownership atomically after the network calls. Drizzle requires
+        // insert-select fields to match the table's complete column order.
+        const [createdMeeting] = await db
+          .insert(meetings)
+          .select(
+            db.select({
+              id: sql<string>`${meetingId}::text`.as("id"),
+              name: sql<string>`${input.name}::text`.as("name"),
+              agenda: sql<string | null>`${input.agenda || null}::text`.as("agenda"),
+              userId: agents.userId,
+              agentId: agents.id,
+              status: sql`'upcoming'::meeting_status`.as("status"),
+              scheduledAt: sql<Date | null>`${input.scheduledAt ?? null}::timestamptz`.as(
+                "scheduled_at"
+              ),
+              startedAt: sql`null::timestamp`.as("started_at"),
+              endedAt: sql`null::timestamp`.as("ended_at"),
+              transcriptUrl: sql`null::text`.as("transcript_url"),
+              recordingUrl: sql`null::text`.as("recording_url"),
+              summary: sql`null::text`.as("summary"),
+              createdAt: sql`now()`.as("created_at"),
+              updatedAt: sql`now()`.as("updated_at"),
+              legalHold: sql`false`.as("legal_hold"),
+              legalHoldReason: sql`null::text`.as("legal_hold_reason"),
+              legalHoldSetAt: sql`null::timestamp`.as("legal_hold_set_at"),
+              transcriptPurgedAt: sql`null::timestamp`.as("transcript_purged_at"),
+              recordingPurgedAt: sql`null::timestamp`.as("recording_purged_at"),
+              redactedAt: sql`null::timestamp`.as("redacted_at"),
+              reminderSentAt: sql`null::timestamp`.as("reminder_sent_at"),
+            })
+            .from(agents)
+            .where(and(
+              eq(agents.id, input.agentId),
+              eq(agents.userId, ctx.auth.user.id)
+            ))
+          )
+          .returning();
+
+        if (!createdMeeting) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+        }
+        await emitMeetingWebhookEvent({
+          eventType: "meeting.created",
+          meeting: createdMeeting,
+          idempotencyKey: buildMeetingWebhookIdempotencyKey({
+            eventType: "meeting.created",
+            meeting: createdMeeting,
+          }),
+        });
+
+        return redactMeetingMediaFields(createdMeeting);
+      } catch (error) {
+        try {
+          await call.delete();
+        } catch (cleanupError) {
+          console.error("Failed to clean up Stream call", { meetingId, cleanupError });
+        }
+        throw error;
+      }
+    }),
+  requestMediaAccess: protectedProcedure
+    .input(
+      z.object({
+        meetingId: z.string().min(1),
+        asset: z.enum(MEDIA_ASSET_TYPES),
+        download: z.boolean().optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      const reqContext = extractRequestContext(await headers());
+      return issueSignedMediaUrl({
+        meetingId: input.meetingId,
+        actorUserId: ctx.auth.user.id,
+        asset: input.asset,
+        download: input.download,
+        context: reqContext,
+      });
+    }),
+  getMediaPolicy: protectedProcedure
+    .input(z.object({ meetingId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      const [row] = await db
+        .select({
+          id: meetings.id,
+          recordingUrl: meetings.recordingUrl,
+          transcriptUrl: meetings.transcriptUrl,
+          policy: meetingAccessPolicies,
+        })
+        .from(meetings)
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!row) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      return {
+        meetingId: row.id,
+        ...resolveEffectiveMediaPolicy(row.policy),
+        hasRecording: Boolean(row.recordingUrl?.trim()),
+        hasTranscript: Boolean(row.transcriptUrl?.trim()),
+      };
+    }),
+  updateMediaPolicy: protectedProcedure
+    .input(updateMediaPolicyInputSchema)
+    .mutation(async ({ ctx, input }) => {
+      const [row] = await db
+        .select({
+          id: meetings.id,
+          policy: meetingAccessPolicies,
+        })
+        .from(meetings)
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!row) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      const now = new Date();
+      const saved = await db.transaction(async (tx) => {
+        const [existingPolicy] = await tx
+          .select()
+          .from(meetingAccessPolicies)
+          .where(eq(meetingAccessPolicies.meetingId, row.id));
+
+        const next = computeUpdatedMediaPolicy(
+          resolveEffectiveMediaPolicy(existingPolicy),
+          {
+            allowRecording: input.allowRecording,
+            allowTranscript: input.allowTranscript,
+            ttlSeconds: input.ttlSeconds,
+            revoked: input.revoked,
+          },
+          now
+        );
+
+        const updateSet: {
+          updatedAt: Date;
+          allowRecording?: boolean;
+          allowTranscript?: boolean;
+          ttlSeconds?: number;
+          revokedAt?: Date | null | ReturnType<typeof sql>;
+        } = {
+          updatedAt: now,
+        };
+        if (input.allowRecording !== undefined) {
+          updateSet.allowRecording = input.allowRecording;
+        }
+        if (input.allowTranscript !== undefined) {
+          updateSet.allowTranscript = input.allowTranscript;
+        }
+        if (input.ttlSeconds !== undefined) {
+          updateSet.ttlSeconds = next.ttlSeconds;
+        }
+        if (input.revoked === true) {
+          updateSet.revokedAt = sql`COALESCE(${meetingAccessPolicies.revokedAt}, ${now})`;
+        } else if (input.revoked === false) {
+          updateSet.revokedAt = null;
+        }
+
+        const [upserted] = await tx
+          .insert(meetingAccessPolicies)
+          .values({
+            meetingId: row.id,
+            userId: ctx.auth.user.id,
+            allowRecording: next.allowRecording,
+            allowTranscript: next.allowTranscript,
+            ttlSeconds: next.ttlSeconds,
+            policyVersion: 1,
+            revokedAt: next.revokedAt,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: meetingAccessPolicies.meetingId,
+            set: {
+              ...updateSet,
+              policyVersion: sql`${meetingAccessPolicies.policyVersion} + 1`,
+            },
+          })
+          .returning();
+
+        return upserted;
+      });
+
+      return {
+        meetingId: row.id,
+        ...resolveEffectiveMediaPolicy(saved),
+      };
+    }),
+  getMediaAccessLogs: protectedProcedure
+    .input(z.object({ meetingId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      const [meeting] = await db
+        .select({ id: meetings.id })
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.meetingId),
+            eq(meetings.userId, ctx.auth.user.id)
+          )
+        );
+
+      if (!meeting) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      return db
+        .select({
+          id: meetingMediaAccessLogs.id,
+          assetType: meetingMediaAccessLogs.assetType,
+          action: meetingMediaAccessLogs.action,
+          outcome: meetingMediaAccessLogs.outcome,
+          denialReason: meetingMediaAccessLogs.denialReason,
+          policyVersion: meetingMediaAccessLogs.policyVersion,
+          tokenId: meetingMediaAccessLogs.tokenId,
+          actorUserId: meetingMediaAccessLogs.actorUserId,
+          createdAt: meetingMediaAccessLogs.createdAt,
+        })
+        .from(meetingMediaAccessLogs)
+        .where(eq(meetingMediaAccessLogs.targetMeetingId, meeting.id))
+        .orderBy(
+          desc(meetingMediaAccessLogs.createdAt),
+          desc(meetingMediaAccessLogs.id)
+        )
+        .limit(50);
     }),
   getOne: protectedProcedure
     .input(z.object({ id: z.string() }))
@@ -495,12 +1866,17 @@ export const meetingsRouter = createTRPCRouter({
         .select({
           ...getTableColumns(meetings),
           agent: agents,
+          mediaPolicy: meetingAccessPolicies,
           duration: sql<number>`EXTRACT(EPOCH FROM (ended_at - started_at))`.as(
             "duration"
           ),
         })
         .from(meetings)
-        .innerJoin(agents, eq(meetings.agentId, agents.id))
+        .leftJoin(agents, eq(meetings.agentId, agents.id))
+        .leftJoin(
+          meetingAccessPolicies,
+          eq(meetingAccessPolicies.meetingId, meetings.id)
+        )
         .where(
           and(eq(meetings.id, input.id), eq(meetings.userId, ctx.auth.user.id))
         );
@@ -512,39 +1888,21 @@ export const meetingsRouter = createTRPCRouter({
         });
       }
 
-      return existingMeeting;
+      const { mediaPolicy, ...meetingRow } = existingMeeting;
+      return {
+        ...redactMeetingMediaFields(meetingRow),
+        mediaPolicy: resolveEffectiveMediaPolicy(mediaPolicy),
+      };
     }),
 
   getMany: protectedProcedure
-    .input(
-      z.object({
-        page: z.number().default(DEFAULT_PAGE),
-        pageSize: z
-          .number()
-          .min(MIN_PAGE_SIZE)
-          .max(MAX_PAGE_SIZE)
-          .default(DEFAULT_PAGE_SIZE),
-        search: z.string().nullish(),
-        agentId: z.string().nullish(),
-        status: z
-          .enum([
-            MeetingStatus.Upcoming,
-            MeetingStatus.Active,
-            MeetingStatus.Completed,
-            MeetingStatus.Processing,
-            MeetingStatus.Cancelled,
-          ])
-          .nullish(),
-        from: z.union([z.string().datetime(), z.literal("")]).nullish(),
-        to: z.union([z.string().datetime(), z.literal("")]).nullish(),
-      })
-    )
+    .input(meetingsGetManySchema)
     .query(async ({ ctx, input }) => {
       const { search, page, pageSize, status, agentId, from, to } = input;
 
       const conditions = and(
         eq(meetings.userId, ctx.auth.user.id),
-        search ? ilike(meetings.name, `%${search}%`) : undefined,
+        search ? ilike(meetings.name, containsPattern(search)) : undefined,
         status ? eq(meetings.status, status) : undefined,
         agentId ? eq(meetings.agentId, agentId) : undefined,
         from ? gte(meetings.createdAt, new Date(from)) : undefined,
@@ -560,21 +1918,28 @@ export const meetingsRouter = createTRPCRouter({
           ),
         })
         .from(meetings)
-        .innerJoin(agents, eq(meetings.agentId, agents.id))
+        .leftJoin(agents, eq(meetings.agentId, agents.id))
         .where(conditions)
-        .orderBy(desc(meetings.createdAt), desc(meetings.id))
+        .orderBy(
+          sql`case when ${meetings.status} = 'upcoming' then 0 else 1 end`,
+          sql`case when ${meetings.status} = 'upcoming' and ${meetings.scheduledAt} is null then 1 else 0 end`,
+          asc(
+            sql`case when ${meetings.status} = 'upcoming' then ${meetings.scheduledAt} end`
+          ),
+          desc(meetings.createdAt),
+          desc(meetings.id)
+        )
         .limit(pageSize)
         .offset((page - 1) * pageSize);
 
       const [total] = await db
         .select({ count: count() })
         .from(meetings)
-        .innerJoin(agents, eq(meetings.agentId, agents.id))
         .where(conditions);
 
       const totalPages = Math.ceil(total.count / pageSize);
       return {
-        items: data,
+        items: data.map((row) => redactMeetingMediaFields(row)),
         total: total.count,
         totalPages,
       };
