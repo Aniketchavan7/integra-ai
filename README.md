@@ -306,6 +306,7 @@ npm run dev
 - **Stream Integration Guide:** [Stream Video and Chat SDK Integration](docs/stream-integration.md) — credentials, tokens, providers, webhooks, and local setup.
 - **Inngest Workflows:** [Inngest Background Event Processing and Summarizer Workflow](docs/inngest-workflows.md) — client setup, `meetings/processing` workflow steps, failure handling, manual retries, and local event simulation.
 - **Risk and Blocker Detection:** [Meeting Risk & Blocker Detection and Alert Preferences](docs/risk-and-blocker-detection.md) — categories, conservative severity caps, transcript evidence verification, deduplication keys, alert preferences, and failure isolation.
+- **Email Notifications:** [Email Notification Preferences, Digests, and Reminders](docs/email-notifications.md) — opt-in settings, email transport, notification workflows, and secure unsubscribe handling.
 - **Media Access Policies:** [Signed Recording & Transcript Access Policies](docs/media-access-policies.md) — per-meeting policies, HMAC signing & rotation, `hasRecording`/`hasTranscript` redaction, proxy route headers, and troubleshooting.
 - **App Router and Hydration:** [Next.js App Router Routes and RSC Hydration](docs/app-router-and-hydration.md) — route map, layout hierarchy, and server/client query hydration patterns.
 - **Transcript and Playback:** [Transcript and Recording Playback](docs/transcript-and-playback.md) — transcript retrieval, timestamp formatting, speaker filtering, and playback synchronization.
