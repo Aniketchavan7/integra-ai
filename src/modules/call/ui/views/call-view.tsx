@@ -14,11 +14,11 @@ interface Props {
 
 export const CallView = ({ meetingId }: Props) => {
   const trpc = useTRPC();
-  const { data, isPending, isError } = useQuery(
+  const { data, isPending, isError, isFetchedAfterMount } = useQuery(
     trpc.meetings.getOne.queryOptions({ id: meetingId }, { refetchOnMount: "always", refetchOnWindowFocus: "always", staleTime: 0 })
   );
 
-  if (isPending || !data || isError) {
+  if (isPending || !isFetchedAfterMount || !data || isError) {
     return (
       <main className="flex min-h-dvh items-center justify-center bg-zinc-950 p-4 text-white">
         <section role="status">
