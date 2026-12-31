@@ -14,7 +14,7 @@ interface Props {
 
 export const CallView = ({ meetingId }: Props) => {
   const trpc = useTRPC();
-  const { data, isFetching, isError, isFetchedAfterMount } = useQuery(
+  const { data, isPending, isError } = useQuery(
     trpc.meetings.getOne.queryOptions({ id: meetingId }, { refetchOnMount: "always", refetchOnWindowFocus: "always", staleTime: 0 })
   );
 
